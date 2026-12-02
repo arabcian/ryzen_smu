@@ -297,6 +297,32 @@ def format_fire_range(pm):
     for label, offset, unit in FIRE_RANGE_FIELDS:
         value, = struct.unpack_from("<f", pm, offset)
         lines.append(f"{label:16} {value:9.3f} {unit}")
+    # Mobile header: RyzenAdj lib/api.c. Dual-CCD candidates: Kyworn/gnr-smu,
+    # docs/architectures/granite_ridge/9950X3D.md (0x620205).
+    lines.append("Mobile and dual-CCD layout candidates")
+    for label, offset, unit in (
+        ("STAPM", 0x004, "W"), ("STAPM limit", 0x000, "W"),
+        ("PPT Slow", 0x014, "W"), ("PPT Slow limit", 0x010, "W"),
+        ("EDC", 0x100, "A"), ("Socket power", 0x068, "W"),
+        ("CCD0 L3 temp", 0x94C, "°C"), ("CCD1 L3 temp", 0x950, "°C"),
+    ):
+        value, = struct.unpack_from("<f", pm, offset)
+        lines.append(f"{label:16} {value:9.3f} {unit}")
+
+    # ZenStates-Core PowerTable.cs: SVI3_RAIL stride is five floats.
+    lines.append("SVI3 layout candidates      VID V   Measured V   Current A   Power W   VRM °C")
+    for rail, base in (("CPU", 0x0C0), ("SoC", 0x0D4), ("Misc", 0x0E8)):
+        vid, volts, amps, watts, temp = struct.unpack_from("<5f", pm, base)
+        lines.append(f"{rail:25} {vid:7.3f} {volts:12.3f} {amps:11.3f} {watts:9.3f} {temp:8.2f}")
+
+    lines.append("Per-core layout candidates")
+    lines.append("SMU slot   Temp °C   Voltage V      C0 %     CC1 %     CC6 %")
+    for slot in range(16):
+        temp, volts, c0, cc1, cc6 = (
+            struct.unpack_from("<f", pm, base + 4 * slot)[0]
+            for base in (0x534, 0x4F4, 0x5F4, 0x634, 0x674)
+        )
+        lines.append(f"{slot:8} {temp:9.2f} {volts:11.3f} {c0:9.2f} {cc1:9.2f} {cc6:9.2f}")
     return "\n".join(lines)
 
 
