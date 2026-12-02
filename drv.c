@@ -71,9 +71,9 @@ MODULE_LICENSE("GPL");
     static struct kobj_attribute dev_attr_##attr = \
         __ATTR(attr, S_IRUSR | S_IRGRP | S_IROTH, attr##_show, attr_store_null);
 
-#define __RW_ATTR(attr) \
+#define __RW_ATTR(attr, show) \
     static struct kobj_attribute dev_attr_##attr = \
-        __ATTR(attr, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, attr##_show, attr##_store);
+        __ATTR(attr, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, show, attr##_store);
 
 static struct ryzen_smu_data {
     struct pci_dev*         device;
@@ -300,99 +300,57 @@ static ssize_t pm_table_size_show(struct kobject *kobj, struct kobj_attribute *a
     return sz;
 }
 
-static ssize_t rsmu_cmd_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
+static DEFINE_MUTEX(legacy_command_mutex);
 
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
+static ssize_t legacy_command_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
+    mutex_lock(&legacy_command_mutex);
+    memcpy(buff, &g_driver.smu_rsp, sizeof(g_driver.smu_rsp));
+    mutex_unlock(&legacy_command_mutex);
+    return sizeof(g_driver.smu_rsp);
+}
+
+static ssize_t legacy_command_store(const char *buff, size_t count, enum smu_mailbox mailbox) {
+    u32 op;
+
+    if (count == sizeof(op))
+        memcpy(&op, buff, sizeof(op));
+    else if (count == sizeof(u8))
+        op = (u8)buff[0];
+    else
+        return -EINVAL;
+
+    mutex_lock(&legacy_command_mutex);
+    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, mailbox);
+    mutex_unlock(&legacy_command_mutex);
+    return count;
 }
 
 static ssize_t rsmu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    u32 op;
-
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32):
-            op = *(u32*)buff;
-            break;
-        case sizeof(u8):
-            op = *(u8*)buff;
-            break;
-        default:
-            return 0;
-    }
-
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_RSMU);
-    return count;
-}
-
-static ssize_t mp1_smu_cmd_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
-
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
+    return legacy_command_store(buff, count, MAILBOX_TYPE_RSMU);
 }
 
 static ssize_t mp1_smu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    u32 op;
-
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32):
-            op = *(u32*)buff;
-            break;
-        case sizeof(u8):
-            op = *(u8*)buff;
-            break;
-        default:
-            return 0;
-    }
-
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_MP1);
-    return count;
+    return legacy_command_store(buff, count, MAILBOX_TYPE_MP1);
 }
 
-static ssize_t hsmp_smu_cmd_show(struct kobject* kobj, struct kobj_attribute* attr, char* buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
-
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
-}
-
-static ssize_t hsmp_smu_cmd_store(struct kobject* kobj, struct kobj_attribute* attr, const char* buff, size_t count) {
-    u32 op;
-
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32) :
-            op = *(u32*)buff;
-            break;
-            case sizeof(u8) :
-                op = *(u8*)buff;
-                break;
-            default:
-                return 0;
-    }
-
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_HSMP);
-    return count;
+static ssize_t hsmp_smu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
+    return legacy_command_store(buff, count, MAILBOX_TYPE_HSMP);
 }
 
 static ssize_t smu_args_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_args);
-
-    memcpy(buff, &g_driver.smu_args.args, sz);
-    return sz;
+    mutex_lock(&legacy_command_mutex);
+    memcpy(buff, g_driver.smu_args.args, sizeof(g_driver.smu_args.args));
+    mutex_unlock(&legacy_command_mutex);
+    return sizeof(g_driver.smu_args.args);
 }
 
 static ssize_t smu_args_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    if (count != sizeof(u32) * 6)
-        return 0;
+    if (count != sizeof(g_driver.smu_args.args))
+        return -EINVAL;
 
+    mutex_lock(&legacy_command_mutex);
     memcpy(g_driver.smu_args.args, buff, count);
+    mutex_unlock(&legacy_command_mutex);
     return count;
 }
 
@@ -438,12 +396,12 @@ __RO_ATTR (codename);
 __RO_ATTR (pm_table_size);
 __RO_ATTR (pm_table_version);
 
-__RW_ATTR (rsmu_cmd);
-__RW_ATTR (mp1_smu_cmd);
-__RW_ATTR (hsmp_smu_cmd);
-__RW_ATTR (smu_args);
+__RW_ATTR (rsmu_cmd, legacy_command_show);
+__RW_ATTR (mp1_smu_cmd, legacy_command_show);
+__RW_ATTR (hsmp_smu_cmd, legacy_command_show);
+__RW_ATTR (smu_args, smu_args_show);
 
-__RW_ATTR (smn);
+__RW_ATTR (smn, smn_show);
 
 static struct attribute *drv_attrs[MAX_ATTRS_LEN] = {
     &dev_attr_drv_version.attr,
@@ -664,7 +622,9 @@ static void ryzen_smu_remove(struct pci_dev *dev) {
     transaction_ready = false;
     mutex_unlock(&transaction_mutex);
     misc_deregister(&transaction_device);
-    // Free allocated resources as well as the SMU
+
+    // Drain the sysfs callbacks before releasing the driver's resources.
+    sysfs_remove_group(g_driver.drv_kobj, &drv_attr_group);
     if (g_driver.pm_table_file) {
         sysfs_remove_bin_file(g_driver.drv_kobj, &dev_battr_pm_table);
         g_driver.pm_table_file = false;

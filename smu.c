@@ -89,6 +89,9 @@ static struct {
 static DEFINE_MUTEX(amd_pci_mutex);
 static DEFINE_MUTEX(amd_smu_mutex);
 
+#define SMU_C2PMSG_START 0x03B10000
+#define SMU_C2PMSG_END   0x03B11000
+
 int smu_smn_rw_address(struct pci_dev *dev, u32 address, u32 *value,
                        int write) {
   int err;
@@ -117,10 +120,24 @@ enum smu_return_val smu_read_address(struct pci_dev *dev, u32 address,
                                                      : SMU_Return_PCIFailed;
 }
 
-enum smu_return_val smu_write_address(struct pci_dev *dev, u32 address,
-                                      u32 value) {
+static enum smu_return_val smu_write_address_raw(struct pci_dev *dev,
+                                                  u32 address, u32 value) {
   return !smu_smn_rw_address(dev, address, &value, 1) ? SMU_Return_OK
                                                       : SMU_Return_PCIFailed;
+}
+
+enum smu_return_val smu_write_address(struct pci_dev *dev, u32 address,
+                                      u32 value) {
+  enum smu_return_val ret;
+
+  if (address < SMU_C2PMSG_START || address >= SMU_C2PMSG_END)
+    return smu_write_address_raw(dev, address, value);
+
+  // Serialize direct SMN writes to mailbox registers with SMU commands.
+  mutex_lock(&amd_smu_mutex);
+  ret = smu_write_address_raw(dev, address, value);
+  mutex_unlock(&amd_smu_mutex);
+  return ret;
 }
 
 void smu_args_init(smu_req_args_t *args, u32 value) {
@@ -135,8 +152,7 @@ void smu_args_init(smu_req_args_t *args, u32 value) {
 enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
                                      smu_req_args_t *args,
                                      enum smu_mailbox mailbox) {
-  u32 retries, tmp, i, rsp_addr, args_addr, cmd_addr;
-  enum smu_return_val ret;
+  u32 retries, tmp, i, rsp_addr, args_addr, cmd_addr, idle_rsp;
   smu_req_args_t output;
 
   // == Pick the correct mailbox address. ==
@@ -203,22 +219,19 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
   }
 
   // Step 2: Write zero (0) to the RSP register.
-  ret = smu_write_address(dev, rsp_addr, 0);
+  idle_rsp = tmp;
+  if (smu_write_address_raw(dev, rsp_addr, 0) != SMU_Return_OK)
+    goto pci_failed;
 
   // Step 3: Write the argument(s) into the argument register(s).
-  for (i = 0; ret == SMU_Return_OK && i < SMU_REQ_MAX_ARGS; i++)
-    ret = smu_write_address(dev, args_addr + (i * 4), args->args[i]);
+  for (i = 0; i < SMU_REQ_MAX_ARGS; i++)
+    if (smu_write_address_raw(dev, args_addr + (i * 4), args->args[i]) !=
+        SMU_Return_OK)
+      goto restore_rsp;
 
   // Step 4: Write the message Id into the Message ID register.
-  if (ret == SMU_Return_OK)
-    ret = smu_write_address(dev, cmd_addr, op);
-
-  if (ret != SMU_Return_OK) {
-    mutex_unlock(&amd_smu_mutex);
-    pr_warn("Failed to write the SMU mailbox for command 0x%x!\n", op);
-
-    return SMU_Return_PCIFailed;
-  }
+  if (smu_write_address_raw(dev, cmd_addr, op) != SMU_Return_OK)
+    goto restore_rsp;
 
   // Step 5: Wait until the Response register is non-zero.
   tmp = 0;
@@ -274,6 +287,15 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
       args->s.arg5);
 
   return SMU_Return_OK;
+
+restore_rsp:
+  // The command write failed or was never reached. Release the mailbox.
+  if (smu_write_address_raw(dev, rsp_addr, idle_rsp) != SMU_Return_OK)
+    pr_warn_ratelimited("Failed to restore the idle SMU response register.\n");
+pci_failed:
+  mutex_unlock(&amd_smu_mutex);
+  pr_warn("Failed to write the SMU mailbox for command 0x%x!\n", op);
+  return SMU_Return_PCIFailed;
 }
 
 int smu_resolve_cpu_class(struct pci_dev *dev) {
@@ -1400,13 +1422,17 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
              g_smu.pm_dram_map_size, g_smu.pm_dram_map_size_alt);
   }
 
+  if (g_smu.pm_dram_map_size > PM_TABLE_MAX_SIZE ||
+      g_smu.pm_dram_map_size_alt >= g_smu.pm_dram_map_size)
+    return SMU_Return_InsufficientSize;
+
   // Validate output buffer size.
   // N.B. In the case of Picasso/RavenRidge 2, we include the secondary PM Table
   // size as well
   if (*len < g_smu.pm_dram_map_size) {
     pr_warn(
-        "Insufficient buffer size for PM table read: %lu < %d version: 0x%X",
-        *len, g_smu.pm_dram_map_size, version);
+        "Insufficient buffer size for PM table read: %zu < %u",
+        *len, g_smu.pm_dram_map_size);
 
     *len = g_smu.pm_dram_map_size;
     return SMU_Return_InsufficientSize;
@@ -1478,6 +1504,8 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
       if (g_smu.pm_table_virt_addr_alt == NULL) {
         pr_err("Failed to map DRAM alt base: %X (0x%X B)",
                g_smu.pm_dram_base_alt, g_smu.pm_dram_map_size_alt);
+        iounmap(g_smu.pm_table_virt_addr);
+        g_smu.pm_table_virt_addr = NULL;
         return SMU_Return_MappedError;
       }
     }

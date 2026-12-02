@@ -42,21 +42,40 @@ struct kernel_param { void *arg; };
 #define memcpy_fromio memcpy
 #define copy_from_user(dst, src, n) (memcpy(dst, src, n), 0)
 #define copy_to_user(dst, src, n) (memcpy(dst, src, n), 0)
-#define ioremap_cache(addr, size) (dram)
-
 static unsigned long jiffies = 10;
 static unsigned char dram[PM_TABLE_MAX_SIZE];
 static unsigned int transfers, secondary_transfers;
 static bool fail_secondary;
+static bool fail_secondary_map;
+static unsigned int unmaps;
 static enum smu_return_val transfer_status = SMU_Return_OK;
 static bool fail_pci;
+static u32 fail_write_address;
+static bool hold_response;
+static bool check_smn_lock;
+#define MAILBOX_BASE 0x03B10000
 static u32 registers[16];
 unsigned int smu_timeout_attempts = 8;
 static pthread_mutex_t amd_smu_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t transaction_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t legacy_command_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long transaction_generation = 1;
 static bool transaction_ready = true;
-static struct { struct pci_dev *device; s64 smn_result; } g_driver;
+static struct {
+    struct pci_dev *device;
+    s64 smn_result;
+    smu_req_args_t smu_args;
+    u32 smu_rsp;
+} g_driver;
+
+static void *ioremap_cache(u64 address, size_t size) {
+    return address == 0x1000 ? dram : fail_secondary_map ? NULL : dram + 0x1000;
+}
+
+static void iounmap(void *address) {
+    assert(address == dram);
+    unmaps++;
+}
 
 static int kstrtouint(const char *text, int base, unsigned int *out) {
     char *end;
@@ -64,22 +83,24 @@ static int kstrtouint(const char *text, int base, unsigned int *out) {
     return *end ? -EINVAL : 0;
 }
 
-enum smu_return_val smu_read_address(struct pci_dev *dev, u32 addr, u32 *out) {
-    if (fail_pci && addr == 12)
-        return SMU_Return_PCIFailed;
-    *out = registers[addr / 4];
-    return SMU_Return_OK;
-}
-
-enum smu_return_val smu_write_address(struct pci_dev *dev, u32 addr, u32 value) {
-    if (fail_pci && addr == 40)
-        return SMU_Return_PCIFailed;
-    registers[addr / 4] = value;
-    if (addr == 4) {
+int smu_smn_rw_address(struct pci_dev *dev, u32 addr, u32 *value, int write) {
+    u32 offset = addr >= MAILBOX_BASE ? addr - MAILBOX_BASE : addr;
+    if (!write) {
+        if (fail_pci && addr == 12)
+            return -EIO;
+        *value = registers[offset / 4];
+        return 0;
+    }
+    if (addr == fail_write_address || (fail_pci && addr == 40))
+        return -EIO;
+    if (check_smn_lock && addr >= MAILBOX_BASE)
+        assert(pthread_mutex_trylock(&amd_smu_mutex) == EBUSY);
+    registers[offset / 4] = *value;
+    if (addr == MAILBOX_BASE + 4 && !hold_response) {
         registers[8] = SMU_Return_OK;
         registers[2]++;
     }
-    return SMU_Return_OK;
+    return 0;
 }
 
 u64 smu_get_dram_base_address(struct pci_dev *dev) { return 0x1000; }
@@ -117,6 +138,8 @@ int main(void) {
     pthread_t workers[2];
     smu_req_args_t args = {.args = {3, 5}};
     unsigned int address = 12, write_pair[] = {40, 2};
+    char legacy_payload[] = {0, 1, 0, 0, 0};
+    u32 legacy_status;
     struct kernel_param param = {&smu_timeout_attempts};
 
     /* A failed transfer must not make an immediate retry look fresh. */
@@ -127,24 +150,52 @@ int main(void) {
     transfer_status = SMU_Return_OK;
     assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && transfers == 2);
     g_smu.pm_dram_map_size_alt = 4;
-    g_smu.pm_table_virt_addr_alt = dram;
+    g_smu.pm_dram_base_alt = 0x2000;
+    g_smu.pm_table_virt_addr = NULL;
     jiffies += 10;
     fail_secondary = true;
     assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_Failed);
     fail_secondary = false;
+    fail_secondary_map = true;
+    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_MappedError);
+    assert(!g_smu.pm_table_virt_addr && unmaps == 1);
+    fail_secondary_map = false;
+    memset(dram + 0x1000, 0xa5, 4);
     assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && secondary_transfers == 2);
+    assert(memcmp(table + len - 4, dram + 0x1000, 4) == 0);
+    g_smu.pm_dram_map_size_alt = g_smu.pm_dram_map_size;
+    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_InsufficientSize);
 
-    g_smu.addr_mp1_mb_rsp = 32;
-    g_smu.addr_mp1_mb_cmd = 4;
-    g_smu.addr_mp1_mb_args = 8;
-    registers[8] = SMU_Return_OK;
-    fail_pci = true;
+    g_smu.addr_mp1_mb_rsp = MAILBOX_BASE + 32;
+    g_smu.addr_mp1_mb_cmd = MAILBOX_BASE + 4;
+    g_smu.addr_mp1_mb_args = MAILBOX_BASE + 8;
+    registers[8] = SMU_Return_Failed;
+    fail_write_address = MAILBOX_BASE + 24;
     assert(smu_send_command(NULL, 1, &args, MAILBOX_TYPE_MP1) == SMU_Return_PCIFailed);
+    assert(registers[8] == SMU_Return_Failed && registers[1] == 0);
+    fail_write_address = MAILBOX_BASE + 4;
+    assert(smu_send_command(NULL, 1, &args, MAILBOX_TYPE_MP1) == SMU_Return_PCIFailed);
+    assert(registers[8] == SMU_Return_Failed && registers[1] == 0);
+    fail_write_address = 0;
+    hold_response = true;
+    assert(smu_send_command(NULL, 1, &args, MAILBOX_TYPE_MP1) == SMU_Return_CommandTimeout);
+    assert(registers[8] == 0 && registers[1] == 1);
+    hold_response = false;
+    check_smn_lock = true;
+    assert(smu_write_address(NULL, MAILBOX_BASE + 32, SMU_Return_OK) == SMU_Return_OK);
+    check_smn_lock = false;
     assert(args.args[0] == 3 && args.args[1] == 5);
+    fail_pci = true;
     assert(smn_store(NULL, NULL, (char *)&address, sizeof(address)) == -EIO);
     assert(smn_show(NULL, NULL, (char *)&address) == -EIO);
     assert(smn_store(NULL, NULL, (char *)write_pair, sizeof(write_pair)) == -EIO);
     fail_pci = false;
+    assert(smu_args_store(NULL, NULL, (char *)&args, sizeof(args) - 1) == -EINVAL);
+    assert(smu_args_store(NULL, NULL, (char *)&args, sizeof(args)) == sizeof(args));
+    assert(legacy_command_store(legacy_payload, 2, MAILBOX_TYPE_MP1) == -EINVAL);
+    assert(legacy_command_store(legacy_payload + 1, 4, MAILBOX_TYPE_MP1) == 4);
+    assert(legacy_command_show(NULL, NULL, (char *)&legacy_status) == sizeof(legacy_status));
+    assert(legacy_status == SMU_Return_OK && g_driver.smu_args.args[0] == 4);
     assert(pthread_create(&workers[0], NULL, send_transactions, (void *)10) == 0);
     assert(pthread_create(&workers[1], NULL, send_transactions, (void *)400) == 0);
     for (int i = 0; i < 2; i++)

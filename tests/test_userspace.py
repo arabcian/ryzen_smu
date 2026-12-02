@@ -124,12 +124,21 @@ class UserspaceTests(unittest.TestCase):
     def test_driver_control_and_transfer_results(self):
         smu = (ROOT / "smu.c").read_text()
         drv = (ROOT / "drv.c").read_text()
-        parts = [smu[smu.index("static struct {"):smu.index("// Both mutexes")]]
+        parts = [
+            smu[smu.index("static struct {"):smu.index("// Both mutexes")],
+            smu[smu.index("#define SMU_C2PMSG_START"):smu.index("int smu_smn_rw_address(")],
+        ]
         for source, signature in (
+            (smu, "enum smu_return_val smu_read_address("),
+            (smu, "static enum smu_return_val smu_write_address_raw("),
+            (smu, "enum smu_return_val smu_write_address("),
             (smu, "enum smu_return_val smu_send_command("),
             (smu, "u32 smu_update_pmtable_size("),
             (smu, "enum smu_return_val smu_read_pm_table("),
             (drv, "static long transaction_ioctl("),
+            (drv, "static ssize_t legacy_command_show("),
+            (drv, "static ssize_t legacy_command_store("),
+            (drv, "static ssize_t smu_args_store("),
             (drv, "static ssize_t smn_store("),
             (drv, "static ssize_t smn_show("),
             (drv, "static int set_timeout_attempts("),
