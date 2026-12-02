@@ -275,6 +275,31 @@ def parse_pm_table():
 
         pm = read_pm_table()
 
+# Byte offsets for PM table 0x621202 only. Clock and rail layout:
+# https://github.com/irusanov/ZenStates-Core/blob/869b7e82572337e5a673e92230edc92bddf0e44b/Hardware/PowerTable.cs#L360
+# PPT, TDC and Tctl: zensmu-core/src/ops/pm_table/layouts.rs (GraniteRidge).
+FIRE_RANGE_FIELDS = (
+    ("PPT Fast", 0x00C, "W"), ("PPT Fast limit", 0x008, "W"),
+    ("TDC", 0x024, "A"), ("TDC limit", 0x020, "A"),
+    ("Tctl", 0x02C, "°C"), ("Tctl limit", 0x028, "°C"),
+    ("EDC limit", 0x0FC, "A"),
+    ("FCLK", 0x11C, "MHz"), ("UCLK", 0x12C, "MHz"), ("MCLK", 0x13C, "MHz"),
+    ("VDDCR SoC", 0x0D8, "V"), ("VDD Misc", 0x0EC, "V"),
+    ("cLDO VDDP", 0x434, "V"), ("cLDO VDDG IOD", 0x40C, "V"),
+    ("cLDO VDDG CCD", 0x414, "V"),
+)
+
+
+def format_fire_range(pm):
+    if len(pm) != 0x994:
+        raise ValueError(f"PM table 0x621202: expected 2452 bytes, got {len(pm)}")
+    lines = []
+    for label, offset, unit in FIRE_RANGE_FIELDS:
+        value, = struct.unpack_from("<f", pm, offset)
+        lines.append(f"{label:16} {value:9.3f} {unit}")
+    return "\n".join(lines)
+
+
 def main():
     if is_root() == False:
         print("Script must be run with root privileges.")
@@ -284,15 +309,27 @@ def main():
         print("The driver doesn't seem to be loaded.")
         return
 
-    global _cpuid
-    _cpuid = cpuid.CPUID()
-    if pm_table_supported():
-        if read_file32(PMT_PATH) != 0x240903:
-            print("WARNING: PM Table version is unsupported. Press any key to continue anyway. Output may be wrong.")
-            input()
+    if not pm_table_supported():
+        sys.exit("PM Table: Unsupported")
+
+    version = read_file32(PMT_PATH)
+    if version == 0x621202:
+        while True:
+            frame = format_fire_range(read_pm_table())
+            print("\033cPM table 0x621202\n" + frame, flush=True)
+            sleep(1)
+    elif version == 0x240903:
+        global _cpuid
+        _cpuid = cpuid.CPUID()
         parse_pm_table()
     else:
-        print("PM Table: Unsupported")
+        sys.exit(f"Unsupported PM table version: 0x{version:06x}")
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, struct.error) as error:
+        sys.exit(str(error))
