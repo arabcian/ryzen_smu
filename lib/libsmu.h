@@ -146,6 +146,7 @@ typedef struct {
     int                         fd_hsmp_smu_cmd;
     int                         fd_smu_args;
     int                         fd_pm_table;
+    char                        fw_version[32];
 
     pthread_mutex_t             lock[SMU_MUTEX_COUNT];
 } smu_obj_t;
@@ -174,6 +175,12 @@ typedef union {
 
 /**
  * Initializes or frees the userspace library for use.
+ *
+ * An initialized object may be used from several threads at once, but smu_free() is not
+ * synchronized with those calls: it closes the descriptors and destroys the locks the
+ * other calls use. The caller must make sure that no other call on the object is running
+ * or can start before it frees the object.
+ *
  * Upon successful initialization, users are allowed to access the following members:
  *  - codename
  *  - smu_if_version
@@ -187,7 +194,8 @@ smu_return_val smu_init(smu_obj_t* obj);
 void smu_free(smu_obj_t* obj);
 
 /**
- * Returns the string representation of the SMU FW version.
+ * Returns the string representation of the SMU FW version. The string is stored in the
+ * object, so it is valid until smu_free() and is never shared between objects or threads.
  */
 const char* smu_get_fw_version(smu_obj_t* obj);
 

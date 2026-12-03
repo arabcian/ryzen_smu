@@ -156,6 +156,75 @@ int main(int argc, char **argv) {
             self.assertEqual(len(sleeping), 8)
             self.assertTrue(all("-- V" in line for line in sleeping))
 
+    def test_monitor_signal_stops_loop_and_pbo_scalar_is_bounded(self):
+        # Drive the real main() with a stubbed library: a termination signal must end the display
+        # loop normally (cursor restored), and the firmware's scalar must never overflow its text.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp, "monitor_signal.c")
+            binary = Path(tmp, "monitor_signal")
+            code = (ROOT / "userspace/monitor_cpu.c").read_text()
+            start = code.index("{", code.index("void get_processor_topology("))
+            end = code.index("\n}", start)
+            code = (
+                code[:start]
+                + "{ *ccds = 2; *ccxs = 2; *cores_per_ccx = 8; *cores = 16;"
+                + code[end:]
+            )
+            src.write_text(
+                code
+                + r"""
+#include <stdlib.h>
+uid_t __wrap_geteuid(void) { return 0; }
+smu_return_val __wrap_smu_init(smu_obj_t* o) {
+    memset(o, 0, sizeof(*o));
+    o->codename = CODENAME_MATISSE;
+    o->pm_table_size = sizeof(pm_table_0x240903);
+    o->pm_table_version = PM_TABLE_SUPPORTED_VERSION;
+    return SMU_Return_OK;
+}
+unsigned int __wrap_smu_pm_tables_supported(smu_obj_t* unused) { return 1; }
+smu_return_val __wrap_smu_send_command(smu_obj_t* o, unsigned int op, smu_arg_t* args,
+    enum smu_mailbox mailbox) {
+    if (op == 0x6C)
+        args->args_f[0] = strtof(getenv("PBO"), NULL);
+    return SMU_Return_OK;
+}
+smu_return_val __wrap_smu_read_pm_table(smu_obj_t* unused, unsigned char* dst, size_t len) {
+    static int calls;
+    memset(dst, 0, len);
+    if (++calls == 2)
+        raise(SIGTERM);
+    return SMU_Return_OK;
+}
+"""
+            )
+            subprocess.run(
+                [
+                    *shlex.split(os.environ.get("CC", "cc")),
+                    "-I",
+                    ROOT / "lib",
+                    src,
+                    ROOT / "lib/libsmu.c",
+                    "-pthread",
+                    "-lm",
+                    "-Wl,--wrap=geteuid,--wrap=smu_init,--wrap=smu_send_command",
+                    "-Wl,--wrap=smu_pm_tables_supported,--wrap=smu_read_pm_table",
+                    "-o",
+                    binary,
+                ],
+                check=True,
+            )
+            for value, shown in (("8", "8x"), ("nan", "?"), ("1e30", "?")):
+                with self.subTest(scalar=value):
+                    run = subprocess.run(
+                        [binary, "-u", "1"], check=False, capture_output=True, text=True,
+                        timeout=10, env=dict(os.environ, PBO=value),
+                    )
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertTrue(run.stdout.endswith("\x1b[?25h"))
+                    line = next(l for l in run.stdout.splitlines() if "Overdrive Scalar" in l)
+                    self.assertIn(shown, line.split("│")[2].split())
+
     def test_monitor_cli_preserves_arguments_and_exit_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             shim = Path(tmp, "wrap.c")

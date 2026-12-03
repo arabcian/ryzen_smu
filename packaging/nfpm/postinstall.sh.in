@@ -1,27 +1,48 @@
 #!/bin/sh
 set -eu
 
+# Debian passes the previously configured version; RPM passes the instance count.
+case "${1:-}" in
+    configure) reload=${2:+yes} ;;
+    ""|0|1) reload= ;;
+    *[!0-9]*) exit 0 ;; # abort-* and other Debian recovery actions
+    *) reload=yes ;;
+esac
 VER="@VERSION@"
 KERNEL="$(uname -r)"
-
-if command -v dkms >/dev/null 2>&1; then
-    if ! dkms status -m ryzen_smu -v "${VER}" -k "${KERNEL}" 2>/dev/null | grep -Eq ': installed([[:space:]]|$)'; then
-        dkms status -m ryzen_smu -v "${VER}" 2>/dev/null | grep -q "ryzen_smu" || \
-            dkms add -m ryzen_smu -v "${VER}" || true
-        if ! dkms build -m ryzen_smu -v "${VER}" -k "${KERNEL}"; then
-            echo "ryzen-smu-dkms: DKMS build failed for ${KERNEL}; running module left untouched." >&2
-            exit 0
-        fi
-        if ! dkms install -m ryzen_smu -v "${VER}" -k "${KERNEL}" --force; then
-            echo "ryzen-smu-dkms: DKMS install failed for ${KERNEL}; running module left untouched." >&2
-            exit 0
-        fi
+pending=/run/ryzen-smu-dkms.reload
+# Sysfs creates a directory for each load. Only retry unloading the same instance.
+module_instance() { stat -Lc '%d:%i' /sys/module/ryzen_smu 2>/dev/null; }
+running="$(module_instance)" || running=
+if ! command -v dkms >/dev/null 2>&1; then
+    echo "ryzen-smu-dkms: DKMS unavailable; skipping driver installation." >&2
+    exit 0
+fi
+if dkms status -m ryzen_smu -v "${VER}" -k "${KERNEL}" 2>/dev/null | grep -Eq ': installed([[:space:]]|$)'; then
+    reload=
+    if [ -n "$running" ] && [ -r "$pending" ] && IFS= read -r saved < "$pending" && [ "$saved" = "$VER $running" ]; then
+        reload=yes
+    fi
+else
+    if ! dkms status -m ryzen_smu -v "${VER}" 2>/dev/null | grep -q ryzen_smu &&
+       ! dkms add -m ryzen_smu -v "${VER}"; then
+        echo "ryzen-smu-dkms: could not register ryzen_smu/${VER}; skipping activation." >&2
+        exit 0
+    fi
+    if ! dkms build -m ryzen_smu -v "${VER}" -k "${KERNEL}" ||
+       ! dkms install -m ryzen_smu -v "${VER}" -k "${KERNEL}" --force; then
+        echo "ryzen-smu-dkms: DKMS build or install failed for ${KERNEL}; skipping activation. Check kernel headers and dkms status." >&2
+        exit 0
     fi
 fi
 
-if command -v modprobe >/dev/null 2>&1; then
-    modprobe -r ryzen_smu >/dev/null 2>&1 || true
-    if ! modprobe ryzen_smu >/dev/null 2>&1; then
-        echo "ryzen-smu-dkms: built & installed ryzen_smu/${VER}, but 'modprobe ryzen_smu' did not load (check Secure Boot / MOK signing or dmesg)." >&2
-    fi
+command -v modprobe >/dev/null 2>&1 || exit 0
+if [ -n "$reload" ] && [ -n "$running" ] && [ "$(module_instance || :)" = "$running" ] && ! modprobe -r ryzen_smu; then
+    (umask 077; printf '%s\n' "$VER $running" > "$pending") 2>/dev/null || :
+    echo "ryzen-smu-dkms: could not unload ryzen_smu; reboot to use the installed build." >&2
+    exit 0
+fi
+rm -f "$pending" 2>/dev/null || :
+if [ ! -d /sys/module/ryzen_smu ] && ! modprobe ryzen_smu; then
+    echo "ryzen-smu-dkms: could not load ryzen_smu/${VER}; check Secure Boot / MOK signing or dmesg." >&2
 fi

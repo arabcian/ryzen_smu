@@ -3,6 +3,7 @@
 /* Ryzen SMU Command Driver */
 
 #include <linux/types.h>
+#include <linux/capability.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/errno.h>
@@ -11,7 +12,6 @@
 #include <linux/kobject.h>
 #include <linux/mutex.h>
 #include <linux/jiffies.h>
-#include <linux/atomic.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <linux/kernfs.h>
@@ -20,6 +20,9 @@
 #include <linux/version.h>
 #include <linux/compat.h>
 #include <linux/miscdevice.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/security.h>
 #include <linux/uaccess.h>
 
 #include "smu.h"
@@ -71,19 +74,23 @@ MODULE_LICENSE("GPL");
     static struct kobj_attribute dev_attr_##attr = \
         __ATTR(attr, S_IRUSR | S_IRGRP | S_IROTH, attr##_show, attr_store_null);
 
-#define __RW_ATTR(attr) \
+/* Check the current caller on each read, including reads at nonzero offsets. */
+#define __RAW_ATTR(attr, show) \
     static struct kobj_attribute dev_attr_##attr = \
-        __ATTR(attr, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, attr##_show, attr##_store);
+        __ATTR_PREALLOC(attr, 0600, show, attr##_store);
 
 static struct ryzen_smu_data {
     struct pci_dev*         device;
     struct kobject*         drv_kobj;
 
     char                    smu_version[64];
+    struct pid*             smu_owner;
+    bool                    smu_args_pending;
     smu_req_args_t          smu_args;
     u32                     smu_rsp;
 
-    atomic64_t              smn_result;
+    struct pid*             smn_owner;
+    s64                     smn_result;
 
     u8*                     pm_table;
     u32                     pm_table_version;
@@ -98,8 +105,6 @@ static struct ryzen_smu_data {
     .smu_args             = { .args = { 0, 0, 0, 0, 0, 0 } },
     .smu_rsp              = SMU_Return_OK,
 
-    .smn_result           = ATOMIC64_INIT(0),
-
     .pm_table             = NULL,
     .pm_table_version     = 0,
     .pm_table_read_size   = PM_TABLE_MAX_SIZE,
@@ -108,6 +113,16 @@ static struct ryzen_smu_data {
 
 /* SMU Command Parameters. */
 uint smu_timeout_attempts = 8192;
+
+static int raw_access_check(void) {
+    if (!capable(CAP_SYS_RAWIO))
+        return -EPERM;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
+    return security_locked_down(LOCKDOWN_PCI_ACCESS);
+#else
+    return 0;
+#endif
+}
 
 /* Serialize transactions with device removal. The mailbox and SMN primitives
  * also serialize the underlying hardware access with existing sysfs users. */
@@ -136,6 +151,9 @@ static long transaction_ioctl(struct file *file, unsigned int command, unsigned 
         return -ENOTTY;
     if (!(file->f_mode & FMODE_WRITE))
         return -EBADF;
+    ret = raw_access_check();
+    if (ret)
+        return ret;
     if (copy_from_user(&tx, user, sizeof(tx)))
         return -EFAULT;
     mutex_lock(&transaction_mutex);
@@ -216,6 +234,48 @@ static DEFINE_MUTEX(pm_table_mutex);
 static unsigned int pm_passes_open;      /* incomplete reads of the current generation */
 static unsigned long pm_last_refresh;    /* jiffies of the last refresh */
 static unsigned long pm_generation = 1;
+static bool pm_table_stale;              /* location, size and version must be re-checked */
+
+/* After resume the firmware may have moved or resized the table, and the sysfs file already
+ * advertises the size seen at probe. The next refresh therefore resolves the base address, the
+ * version and the size again and serves the table only if they still match the probe. A failed
+ * check is not repeated for a second, so readers can't hammer the SMU while it is unsettled. */
+static unsigned long pm_revalidate_after;
+
+static int pm_table_revalidate(void) {
+    u32 version;
+    size_t len = PM_TABLE_MAX_SIZE;
+
+    smu_pm_invalidate();
+    if (g_driver.pm_table_version &&
+        (smu_get_pm_table_version(g_driver.device, &version) != SMU_Return_OK ||
+         version != g_driver.pm_table_version))
+        goto changed;
+    if (smu_read_pm_table(g_driver.device, g_driver.pm_table, &len) != SMU_Return_OK ||
+        len != g_driver.pm_table_read_size)
+        goto changed;
+    return 0;
+changed:
+    smu_pm_invalidate();
+    return -EIO;
+}
+
+static int pm_table_refresh(void) {
+    size_t len = PM_TABLE_MAX_SIZE;
+    int err;
+
+    if (!pm_table_stale)
+        return smu_read_pm_table(g_driver.device, g_driver.pm_table, &len) == SMU_Return_OK ?
+               0 : -EIO;
+    if (time_before(jiffies, pm_revalidate_after))
+        return -EIO;
+    err = pm_table_revalidate();
+    if (err)
+        pm_revalidate_after = jiffies + HZ;
+    else
+        pm_table_stale = false;
+    return err;
+}
 
 /* PM tables can exceed a page (Storm Peak 0x1E3C), so the table is a binary attribute: the kernel
  * serves it in page-sized chunks and, because .size is set before the file is created, clamps every
@@ -228,9 +288,9 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
                              char *buf, loff_t off, size_t count) {
     struct seq_file *seq = filp->private_data;
     struct kernfs_open_file *of = seq->private;
-    size_t len = PM_TABLE_MAX_SIZE;
     size_t size;
     unsigned long reader_generation;
+    int err;
 
     if (off < 0 || !count)
         return 0;
@@ -246,23 +306,26 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
 
     /* A binary sysfs attribute leaves kernfs's per-open private slot available. */
     reader_generation = (unsigned long)of->priv;
-    if (off == 0) {
+    /* A read that does not continue a pass of this file starts one, wherever it begins, so a
+     * nonzero first offset can't be served from a snapshot nobody refreshed. */
+    if (off == 0 || !reader_generation) {
         if (reader_generation == pm_generation && pm_passes_open)
             pm_passes_open--;
         reader_generation = 0;
         of->priv = NULL;
 
-        if (!pm_passes_open || time_after_eq(jiffies, pm_last_refresh + HZ)) {
-            if (smu_read_pm_table(g_driver.device, g_driver.pm_table, &len) != SMU_Return_OK) {
+        if (!pm_passes_open || pm_table_stale || time_after_eq(jiffies, pm_last_refresh + HZ)) {
+            err = pm_table_refresh();
+            if (err) {
                 mutex_unlock(&pm_table_mutex);
-                return -EIO;
+                return err;
             }
             pm_last_refresh = jiffies;
             pm_passes_open = 0;
             if (++pm_generation == 0)
                 pm_generation = 1;
         }
-    } else if (reader_generation && reader_generation != pm_generation) {
+    } else if (reader_generation != pm_generation) {
         mutex_unlock(&pm_table_mutex);
         return -EAGAIN;
     }
@@ -300,121 +363,151 @@ static ssize_t pm_table_size_show(struct kobject *kobj, struct kobj_attribute *a
     return sz;
 }
 
-static ssize_t rsmu_cmd_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
+static DEFINE_MUTEX(legacy_command_mutex);
 
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
+/* Hold a reference to the process identity so PID reuse can't transfer ownership. */
+static void replace_legacy_owner(struct pid **owner, struct pid *pid) {
+    struct pid *previous = *owner;
+
+    *owner = get_pid(pid);
+    put_pid(previous);
+}
+
+/* Sysfs callbacks have drained, so nobody can acquire a new owner. */
+static void clear_legacy_owners(void) {
+    replace_legacy_owner(&g_driver.smu_owner, NULL);
+    replace_legacy_owner(&g_driver.smn_owner, NULL);
+}
+
+static ssize_t legacy_command_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
+    ssize_t ret = raw_access_check();
+
+    if (ret)
+        return ret;
+    mutex_lock(&legacy_command_mutex);
+    if (!g_driver.smu_owner)
+        ret = -ENODATA;
+    else if (g_driver.smu_owner != task_tgid(current))
+        ret = -EAGAIN;
+    else if (g_driver.smu_args_pending)
+        ret = -ENODATA;
+    else {
+        memcpy(buff, &g_driver.smu_rsp, sizeof(g_driver.smu_rsp));
+        ret = sizeof(g_driver.smu_rsp);
+    }
+    mutex_unlock(&legacy_command_mutex);
+    return ret;
+}
+
+static ssize_t legacy_command_store(const char *buff, size_t count, enum smu_mailbox mailbox) {
+    u32 op;
+    ssize_t ret = raw_access_check();
+
+    if (ret)
+        return ret;
+    if (count == sizeof(op))
+        memcpy(&op, buff, sizeof(op));
+    else if (count == sizeof(u8))
+        op = (u8)buff[0];
+    else
+        return -EINVAL;
+
+    mutex_lock(&legacy_command_mutex);
+    if (!g_driver.smu_owner)
+        ret = -ENODATA;
+    else if (g_driver.smu_owner != task_tgid(current))
+        ret = -EBUSY;
+    else if (!g_driver.smu_args_pending)
+        ret = -ENODATA;
+    else {
+        g_driver.smu_args_pending = false;
+        g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, mailbox);
+        ret = count;
+    }
+    mutex_unlock(&legacy_command_mutex);
+    return ret;
 }
 
 static ssize_t rsmu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    u32 op;
-
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32):
-            op = *(u32*)buff;
-            break;
-        case sizeof(u8):
-            op = *(u8*)buff;
-            break;
-        default:
-            return 0;
-    }
-
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_RSMU);
-    return count;
-}
-
-static ssize_t mp1_smu_cmd_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
-
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
+    return legacy_command_store(buff, count, MAILBOX_TYPE_RSMU);
 }
 
 static ssize_t mp1_smu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    u32 op;
-
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32):
-            op = *(u32*)buff;
-            break;
-        case sizeof(u8):
-            op = *(u8*)buff;
-            break;
-        default:
-            return 0;
-    }
-
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_MP1);
-    return count;
+    return legacy_command_store(buff, count, MAILBOX_TYPE_MP1);
 }
 
-static ssize_t hsmp_smu_cmd_show(struct kobject* kobj, struct kobj_attribute* attr, char* buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
-
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
-}
-
-static ssize_t hsmp_smu_cmd_store(struct kobject* kobj, struct kobj_attribute* attr, const char* buff, size_t count) {
-    u32 op;
-
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32) :
-            op = *(u32*)buff;
-            break;
-            case sizeof(u8) :
-                op = *(u8*)buff;
-                break;
-            default:
-                return 0;
-    }
-
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_HSMP);
-    return count;
+static ssize_t hsmp_smu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
+    return legacy_command_store(buff, count, MAILBOX_TYPE_HSMP);
 }
 
 static ssize_t smu_args_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_args);
+    ssize_t ret = raw_access_check();
 
-    memcpy(buff, &g_driver.smu_args.args, sz);
-    return sz;
+    if (ret)
+        return ret;
+    mutex_lock(&legacy_command_mutex);
+    if (!g_driver.smu_owner)
+        ret = -ENODATA;
+    else if (g_driver.smu_owner != task_tgid(current))
+        ret = -EAGAIN;
+    else {
+        memcpy(buff, g_driver.smu_args.args, sizeof(g_driver.smu_args.args));
+        ret = sizeof(g_driver.smu_args.args);
+    }
+    mutex_unlock(&legacy_command_mutex);
+    return ret;
 }
 
 static ssize_t smu_args_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    if (count != sizeof(u32) * 6)
-        return 0;
+    int ret = raw_access_check();
 
+    if (ret)
+        return ret;
+    if (count != sizeof(g_driver.smu_args.args))
+        return -EINVAL;
+
+    mutex_lock(&legacy_command_mutex);
+    replace_legacy_owner(&g_driver.smu_owner, task_tgid(current));
+    g_driver.smu_args_pending = true;
     memcpy(g_driver.smu_args.args, buff, count);
+    mutex_unlock(&legacy_command_mutex);
     return count;
 }
 
 static ssize_t smn_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    s64 result = atomic64_read(&g_driver.smn_result);
     u32 value;
+    ssize_t ret = raw_access_check();
 
-    if (result < 0)
-        return result;
-    value = result;
-    memcpy(buff, &value, sizeof(value));
-    return sizeof(value);
+    if (ret)
+        return ret;
+    mutex_lock(&legacy_command_mutex);
+    if (!g_driver.smn_owner)
+        ret = -ENODATA;
+    else if (g_driver.smn_owner != task_tgid(current))
+        ret = -EAGAIN;
+    else if (g_driver.smn_result < 0)
+        ret = g_driver.smn_result;
+    else {
+        value = g_driver.smn_result;
+        memcpy(buff, &value, sizeof(value));
+        ret = sizeof(value);
+    }
+    mutex_unlock(&legacy_command_mutex);
+    return ret;
 }
 
 static ssize_t smn_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff,
-size_t count) {
+                         size_t count) {
     u32 address, value;
     enum smu_return_val status;
+    int ret = raw_access_check();
 
+    if (ret)
+        return ret;
     if (count != sizeof(address) && count != sizeof(address) + sizeof(value))
         return -EINVAL;
     memcpy(&address, buff, sizeof(address));
+    mutex_lock(&legacy_command_mutex);
     if (count == sizeof(address)) {
         status = smu_read_address(g_driver.device, address, &value);
     } else {
@@ -422,12 +515,10 @@ size_t count) {
         status = smu_write_address(g_driver.device, address, value);
         value = status;
     }
-    if (status != SMU_Return_OK) {
-        atomic64_set(&g_driver.smn_result, -EIO);
-        return -EIO;
-    }
-    atomic64_set(&g_driver.smn_result, value);
-    return count;
+    replace_legacy_owner(&g_driver.smn_owner, task_tgid(current));
+    g_driver.smn_result = status == SMU_Return_OK ? (s64)value : -EIO;
+    mutex_unlock(&legacy_command_mutex);
+    return status == SMU_Return_OK ? (ssize_t)count : -EIO;
 }
 
 __RO_ATTR (drv_version);
@@ -438,12 +529,11 @@ __RO_ATTR (codename);
 __RO_ATTR (pm_table_size);
 __RO_ATTR (pm_table_version);
 
-__RW_ATTR (rsmu_cmd);
-__RW_ATTR (mp1_smu_cmd);
-__RW_ATTR (hsmp_smu_cmd);
-__RW_ATTR (smu_args);
-
-__RW_ATTR (smn);
+__RAW_ATTR (rsmu_cmd, legacy_command_show);
+__RAW_ATTR (mp1_smu_cmd, legacy_command_show);
+__RAW_ATTR (hsmp_smu_cmd, legacy_command_show);
+__RAW_ATTR (smu_args, smu_args_show);
+__RAW_ATTR (smn, smn_show);
 
 static struct attribute *drv_attrs[MAX_ATTRS_LEN] = {
     &dev_attr_drv_version.attr,
@@ -474,11 +564,23 @@ static struct attribute_group drv_attr_group = {
     .attrs = drv_attrs,
 };
 
+/* Forget the PM table's per-device state so a rebind or a later probe starts clean. */
+static void reset_pm_state(void) {
+    mutex_lock(&pm_table_mutex);
+    g_driver.pm_table_version = 0;
+    g_driver.pm_table_read_size = PM_TABLE_MAX_SIZE;
+    pm_passes_open = 0;
+    pm_last_refresh = 0;
+    pm_table_stale = false;
+    pm_revalidate_after = 0;
+    mutex_unlock(&pm_table_mutex);
+}
+
 static int ryzen_smu_get_version(enum smu_mailbox mb, int show) {
     u32 ver;
 
     ver = smu_get_version(g_driver.device, mb);
-    if (ver >= 0xF0 && ver <= 0xFF) {
+    if ((ver >= 0xF0 && ver <= 0xFF) || ver == 0xFFFFFFFF) {
         pr_err("Failed to query the %sSMU version: %d",
             mb == MAILBOX_TYPE_RSMU ? "R" : "MP1 ", ver);
         return -EINVAL;
@@ -649,11 +751,13 @@ _CONTINUE_SETUP:
     kobject_put(g_driver.drv_kobj);
     g_driver.drv_kobj = NULL;
 FAIL:
+    clear_legacy_owners();
     if (g_driver.pm_table) {
         kfree(g_driver.pm_table);
         g_driver.pm_table = NULL;
     }
     dev_battr_pm_table.size = 0;
+    reset_pm_state();
     smu_cleanup();
     g_driver.device = NULL;
     return err;
@@ -664,7 +768,10 @@ static void ryzen_smu_remove(struct pci_dev *dev) {
     transaction_ready = false;
     mutex_unlock(&transaction_mutex);
     misc_deregister(&transaction_device);
-    // Free allocated resources as well as the SMU
+
+    // Drain the sysfs callbacks before releasing the driver's resources.
+    sysfs_remove_group(g_driver.drv_kobj, &drv_attr_group);
+    clear_legacy_owners();
     if (g_driver.pm_table_file) {
         sysfs_remove_bin_file(g_driver.drv_kobj, &dev_battr_pm_table);
         g_driver.pm_table_file = false;
@@ -684,11 +791,29 @@ static void ryzen_smu_remove(struct pci_dev *dev) {
     drv_attrs[MAX_ATTRS_LEN - 4] = NULL;
     drv_attrs[MAX_ATTRS_LEN - 3] = NULL;
     drv_attrs[MAX_ATTRS_LEN - 2] = NULL;
-    pm_passes_open = 0;
+    reset_pm_state();
 
     smu_cleanup();
     g_driver.device = NULL;
 }
+
+/* The firmware may have moved or resized the PM table while the system slept. Nothing is asked of
+ * the SMU here, it may not be answering yet: the next read re-checks the table before serving it. */
+static int ryzen_smu_resume(struct device *dev) {
+    mutex_lock(&pm_table_mutex);
+    pm_table_stale = true;
+    pm_revalidate_after = 0;
+    pm_passes_open = 0;
+    if (++pm_generation == 0)
+        pm_generation = 1;
+    mutex_unlock(&pm_table_mutex);
+    return 0;
+}
+
+static const struct dev_pm_ops ryzen_smu_pm_ops = {
+    .resume = ryzen_smu_resume,
+    .restore = ryzen_smu_resume,
+};
 
 static struct pci_device_id ryzen_smu_id_table[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_ROOT) },
@@ -714,14 +839,17 @@ static struct pci_driver ryzen_smu_driver = {
     .remove = ryzen_smu_remove,
     .probe = ryzen_smu_probe,
     .name = KBUILD_MODNAME,
+    .driver.pm = &ryzen_smu_pm_ops,
 };
 
 static int __init ryzen_smu_driver_init(void) {
     // By default the driver will not be used to communicate with the
     //  northbridge so we forcefully tell the system to use it.
-    if (pci_register_driver(&ryzen_smu_driver) < 0) {
-        pr_err("Failed to register the PCI driver.");
-        return 1;
+    int err = pci_register_driver(&ryzen_smu_driver);
+
+    if (err < 0) {
+        pr_err("Failed to register the PCI driver (%d).", err);
+        return err;
     }
 
     return 0;

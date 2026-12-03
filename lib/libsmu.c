@@ -194,6 +194,21 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     return SMU_Return_OK;
 }
 
+static void format_fw_version(smu_obj_t* obj) {
+    // Determine if this is a 24-bit or 32-bit version and show it accordingly.
+    if (obj->smu_version <= 0x0F) {
+        snprintf(obj->fw_version, sizeof(obj->fw_version), "%u", obj->smu_version);
+    } else if (obj->smu_version & 0xff000000) {
+        snprintf(obj->fw_version, sizeof(obj->fw_version), "%u.%u.%u.%u",
+            (obj->smu_version >> 24) & 0xff, (obj->smu_version >> 16) & 0xff,
+            (obj->smu_version >> 8) & 0xff, obj->smu_version & 0xff);
+    } else {
+        snprintf(obj->fw_version, sizeof(obj->fw_version), "%u.%u.%u",
+            (obj->smu_version >> 16) & 0xff, (obj->smu_version >> 8) & 0xff,
+            obj->smu_version & 0xff);
+    }
+}
+
 smu_return_val smu_init(smu_obj_t* obj) {
     int i, ret;
 
@@ -210,6 +225,7 @@ smu_return_val smu_init(smu_obj_t* obj) {
     ret = smu_init_parse(obj);
     if (ret != SMU_Return_OK)
         return ret;
+    format_fw_version(obj);
 
     // The driver must provide access to these files.
     if (!try_open_path(SMN_PATH, O_RDWR, &obj->fd_smn) ||
@@ -257,25 +273,10 @@ void smu_free(smu_obj_t* obj) {
 }
 
 const char* smu_get_fw_version(smu_obj_t* obj) {
-    static char fw[32] = { 0 };
-
     if (!obj->init)
         return "Uninitialized";
 
-    // Determine if this is a 24-bit or 32-bit version and show it accordingly.
-    if (obj->smu_version <= 0x0F) {
-        sprintf(fw, "%u", obj->smu_version);
-    } else if (obj->smu_version & 0xff000000) {
-        sprintf(fw, "%d.%d.%d.%d",
-            (obj->smu_version >> 24) & 0xff, (obj->smu_version >> 16) & 0xff,
-            (obj->smu_version >> 8) & 0xff, obj->smu_version & 0xff);
-    }
-    else
-        sprintf(fw, "%d.%d.%d",
-            (obj->smu_version >> 16) & 0xff, (obj->smu_version >> 8) & 0xff,
-            obj->smu_version & 0xff);
-
-    return fw;
+    return obj->fw_version;
 }
 
 /* Zero means the device was absent before submission and the legacy sysfs

@@ -40,6 +40,10 @@
 #define PM_TABLE_SUPPORTED_VERSION      0x240903
 #define PM_TABLE_ZEN5_VERSION           0x620205
 
+// Only async-signal-safe work is allowed in a signal handler: the display loops notice this flag
+// and the terminal is restored on the normal path.
+static volatile sig_atomic_t stop_requested;
+
 #define READ_SMN_V1(offs) { if (smu_read_smn_addr(&obj, offs + offset, &value1) != SMU_Return_OK) goto _READ_ERROR; }
 #define READ_SMN_V2(offs) { if (smu_read_smn_addr(&obj, offs + offset, &value2) != SMU_Return_OK) goto _READ_ERROR; }
 
@@ -382,9 +386,14 @@ unsigned int count_set_bits(unsigned int v) {
     return result;
 }
 
-void get_fuse_topology(int fam, int model, unsigned int* ccds_enabled, unsigned int* ccds_disabled,
+// The fuse addresses below are only known for Zen 1 to Zen 3 (families 17h and 19h). Anything else
+// returns -1 without touching the SMN address space.
+int get_fuse_topology(int fam, int model, unsigned int* ccds_enabled, unsigned int* ccds_disabled,
     unsigned int* cores_disabled, unsigned int* smt_enabled) {
     unsigned int ccds_down, ccds_present, core_fuse, core_fuse_addr, ccd_fuse1, ccd_fuse2;
+
+    if (fam != 0x17 && fam != 0x19)
+        return -1;
 
     ccd_fuse1 = 0x5D218;
     ccd_fuse2 = 0x5D21C;
@@ -418,6 +427,7 @@ void get_fuse_topology(int fam, int model, unsigned int* ccds_enabled, unsigned 
 
     *cores_disabled = core_fuse & 0xFF;
     *smt_enabled = (core_fuse & (1 << 8)) != 0;
+    return 0;
 }
 
 void get_processor_topology(unsigned int* ccds, unsigned int *ccxs,
@@ -430,7 +440,13 @@ void get_processor_topology(unsigned int* ccds, unsigned int *ccxs,
     model = ((eax & 0xf0000) >> 12) + ((eax & 0xf0) >> 4);
     logical_cores = (ebx >> 16) & 0xFF;
 
-    get_fuse_topology(fam, model, &ccds_enabled, &ccds_disabled, &core_disable_map, &smt);
+    if (get_fuse_topology(fam, model, &ccds_enabled, &ccds_disabled, &core_disable_map, &smt) != 0) {
+        // No known fuse layout: only the core count is reported, SMT comes from CPUID.
+        *ccds = *ccxs = *cores_per_ccx = 0;
+        smt = __get_cpuid(0x8000001E, &eax, &ebx, &ecx, &edx) && ((ebx >> 8) & 0xF) != 0;
+        *cores = smt ? logical_cores / 2 : logical_cores;
+        return;
+    }
 
     *ccds = count_set_bits(ccds_enabled);
 
@@ -504,7 +520,11 @@ const char* get_pbo_scalar(smu_obj_t* obj) {
     if (smu_send_command(obj, 0x6C, &args, SMU_TYPE_RSMU) != SMU_Return_OK)
         return "?";
 
-    sprintf(buf, "%.fx", args.args_f[0]);
+    // The value comes from the firmware: keep it out of the format unless it is a sane scalar.
+    if (!isfinite(args.args_f[0]) || args.args_f[0] < 0.f || args.args_f[0] > 100.f)
+        return "?";
+
+    snprintf(buf, sizeof(buf), "%.fx", args.args_f[0]);
     return buf;
 }
 
@@ -536,7 +556,7 @@ static void start_pm_monitor_zen5(unsigned char *pm_buf) {
 
     pmt = (ppm_table_0x620205)pm_buf;
 
-    while(1) {
+    while (!stop_requested) {
         read_monitor_sample(pm_buf);
 
         fprintf(stdout, "\e[1;1H\e[2J");
@@ -630,6 +650,7 @@ void start_pm_monitor(int force) {
 
     if (obj.pm_table_version == PM_TABLE_ZEN5_VERSION) {
         start_pm_monitor_zen5(pm_buf);
+        free(pm_buf);
         return;
     }
 
@@ -671,7 +692,7 @@ void start_pm_monitor(int force) {
             break;
     }
 
-    while(1) {
+    while (!stop_requested) {
         read_monitor_sample(pm_buf);
 
         fprintf(stdout, "\e[1;1H\e[2J");
@@ -679,7 +700,10 @@ void start_pm_monitor(int force) {
         fprintf(stdout, "╭────────────────────────────────────────────────┬─────────────────────────────────────────────────╮\n");
         print_line("CPU Model", "%s", name);
         print_line("Processor Code Name", "%s", codename);
-        print_line("Core Configuration", "%d (%d-%d-%d)", cores, ccds, ccxs, cores_per_ccx);
+        if (ccds)
+            print_line("Core Configuration", "%d (%d-%d-%d)", cores, ccds, ccxs, cores_per_ccx);
+        else
+            print_line("Core Configuration", "%d", cores);
         if (max_freq)
             print_line("Maximum Frequency", "%d MHz", max_freq);
         print_line("Overdrive Scalar", "%s", scalar ? scalar : "unknown");
@@ -784,6 +808,8 @@ void start_pm_monitor(int force) {
         fflush(stdout);
         sleep(update_time_s);
     }
+
+    free(pm_buf);
 }
 
 void print_version() {
@@ -845,16 +871,23 @@ void parse_args(int argc, char** argv, int* force, int* timings) {
 }
 
 void signal_interrupt(int sig) {
-    switch (sig) {
-        case SIGINT:
-        case SIGABRT:
-        case SIGTERM:
-            // Re-enable the cursor.
-            fprintf(stdout, "\e[?25h");
-            exit(0);
-        default:
-            break;
-    }
+    (void)sig;
+    stop_requested = 1;
+}
+
+static int install_signal_handlers(void) {
+    static const int signals[] = { SIGABRT, SIGTERM, SIGINT };
+    struct sigaction action;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = signal_interrupt;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i)
+        if (sigaction(signals[i], &action, NULL) != 0)
+            return -1;
+    return 0;
 }
 
 // Checks if the program has the required permissions for the driver.
@@ -887,9 +920,7 @@ static void elevate_if_necessary(int argc, char** argv) {
 int main(int argc, char** argv) {
     smu_return_val ret;
 
-    if ((signal(SIGABRT, signal_interrupt) == SIG_ERR) ||
-        (signal(SIGTERM, signal_interrupt) == SIG_ERR) ||
-        (signal(SIGINT, signal_interrupt) == SIG_ERR)) {
+    if (install_signal_handlers() != 0) {
         fprintf(stderr, "Can't set up signal hooks.\n");
         exit(-1);
     }
@@ -904,10 +935,16 @@ int main(int argc, char** argv) {
         exit(-2);
     }
 
-    if (timings)
+    if (timings) {
         print_memory_timings();
-    else
+    } else {
         start_pm_monitor(force);
 
+        // The display loops end on a termination signal: show the cursor again.
+        fputs("\e[?25h", stdout);
+        fflush(stdout);
+    }
+
+    smu_free(&obj);
     return 0;
 }

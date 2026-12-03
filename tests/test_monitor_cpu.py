@@ -1,5 +1,6 @@
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -23,6 +24,36 @@ class MonitorTests(unittest.TestCase):
         for size in (0x518, 0x993, 0x998):
             with self.assertRaises(ValueError):
                 monitor.format_fire_range(bytes(size))
+
+    def test_ccd_count_uses_per_bit_masks_and_known_families_only(self):
+        zen3 = (0xA << 20) | (2 << 16) | (0xF << 8) | (1 << 4)
+        zen5 = (0xB << 20) | (0xF << 8)
+        # CCD 0, 1 and 2 present, CCD 0 down through bit 30 and CCD 2 down through the second fuse.
+        regs = {0x5D218: (0b111 << 22) | (1 << 30), 0x5D21C: 0b000001}
+        with (patch.object(monitor, "_cpuid", return_value=(zen3, 0, 0, 0), create=True),
+              patch.object(monitor, "read_smn_addr", side_effect=regs.__getitem__)):
+            self.assertEqual(monitor.getCCDCount(), 1)
+        with (patch.object(monitor, "_cpuid", return_value=(zen5, 0, 0, 0), create=True),
+              patch.object(monitor, "read_smn_addr") as read):
+            self.assertEqual(monitor.getCCDCount(), 0)
+            read.assert_not_called()
+
+    def test_core_count_comes_from_the_kernel_topology(self):
+        with tempfile.TemporaryDirectory() as temp:
+            paths = []
+            for cpu, (package, core) in enumerate([(0, 0), (0, 0), (0, 1), (0, 1)]):
+                path = Path(temp, f"cpu{cpu}")
+                path.mkdir()
+                (path / "physical_package_id").write_text(f"{package}\n")
+                (path / "core_id").write_text(f"{core}\n")
+                paths.append(str(path))
+            with patch.object(monitor.glob, "glob", return_value=paths):
+                self.assertEqual(monitor.getCoreCount(), 2)
+
+    def test_zero_cores_and_zero_limits_do_not_divide_by_zero(self):
+        self.assertEqual(monitor.getCoreVoltage(bytes(0x400), 0), (0.0, 0.0, 0.0))
+        self.assertEqual(monitor.ratio(5.0, 0.0), 0.0)
+        self.assertEqual(monitor.ratio(5.0, 10.0), 0.5)
 
     def test_unknown_version_stops_before_polling(self):
         with (patch.object(monitor, "is_root", return_value=True),

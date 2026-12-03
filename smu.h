@@ -150,6 +150,13 @@ int smu_init(struct pci_dev* dev);
 void smu_cleanup(void);
 
 /**
+ * Drops the PM table mappings and everything cached about the table. The next
+ * smu_read_pm_table() resolves the base address, version and size again. Use
+ * it when the table location may have changed, e.g. after resume.
+ */
+void smu_pm_invalidate(void);
+
+/**
  * Returns the running processor's detected code name.
  */
 enum smu_processor_codename smu_get_codename(void);

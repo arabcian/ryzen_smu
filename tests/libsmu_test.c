@@ -105,8 +105,11 @@ int main(int argc, char **argv) {
         legacy_fail_fd = object.fd_smn;
         assert(smu_write_smn_addr(&object, 8, 123) == SMU_Return_PCIFailed);
     }
-    if (strcmp(test, "short-firmware") == 0)
+    if (strcmp(test, "short-firmware") == 0) {
+        /* The text lives in the object, not in storage shared between objects. */
         assert(strcmp(smu_get_fw_version(&object), "5") == 0);
+        assert(smu_get_fw_version(&object) == object.fw_version);
+    }
     if (strcmp(test, "shimada") == 0)
         assert(strcmp(smu_codename_to_str(&object), "Shimada Peak") == 0);
     if (strcmp(test, "chagall") == 0)

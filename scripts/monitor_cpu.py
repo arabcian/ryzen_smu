@@ -1,5 +1,6 @@
 #!/bin/python3
 
+import glob
 import os
 import sys
 import struct
@@ -87,54 +88,59 @@ def read_double(buffer, offset):
 def read_int(buffer, offset):
     return struct.unpack("@I", buffer[offset:(offset + 4)])[0]
 
+def _cpu_family_model():
+    eax, ebx, ecx, edx = _cpuid(0x00000001)
+    family = ((eax >> 8) & 0xF) + ((eax >> 20) & 0xFF)
+    model = ((eax >> 12) & 0xF0) + ((eax >> 4) & 0xF)
+    return family, model
+
 def getCCDCount():
-    ccdCount = 0
+    # The CCD fuse layout is only known for families 17h and 19h. Elsewhere the count is unknown
+    # and reported as 0 rather than read from registers that belong to another family.
+    family, model = _cpu_family_model()
+    if family not in (0x17, 0x19):
+        return 0
 
-    value1 = (read_smn_addr(0x5D21A) >> 22) & 0xff
-    value2 = (read_smn_addr(0x5D21B) >> 30) & 0xff
-    value3 = read_smn_addr(0x5D21C) & 0x3f
+    fuse1, fuse2 = 0x5D218, 0x5D21C
+    if family == 0x17 and model != 0x71:
+        fuse1 += 0x40
+        fuse2 += 0x40
 
-    value4 = value2 | (4 * value3)
+    value1 = read_smn_addr(fuse1)
+    value2 = read_smn_addr(fuse2)
 
-    if ((value1 & 1) == 0 or value4 & 1):
-      ccdCount = ccdCount;
-    else:
-      ccdCount = ccdCount + 1
+    present = (value1 >> 22) & 0xFF
+    down = ((value2 & 0x3F) << 2) | ((value1 >> 30) & 0x3)
 
-    if (0x80000000 & value1 and (0x80000000 & value4) == 0):
-        ccdCount = ccdCount + 1
+    return bin(present & ~down & 0xFF).count("1")
 
-    if (0x40000000 & value1 and (0x40000000 & value4) == 0):
-        ccdCount = ccdCount + 1
-
-    if (0x20000000 & value1 and (0x20000000 & value4) == 0):
-        ccdCount = ccdCount + 1
-
-    if (0x10000000 & value1 and (0x10000000 & value4) == 0):
-        ccdCount = ccdCount + 1
-
-    if (0x8000000 & value1 and (0x8000000 & value4) == 0):
-        ccdCount = ccdCount + 1
-
-    if (0x4000000 & value1 and (0x4000000 & value4) == 0):
-        ccdCount = ccdCount + 1
-
-    if (0x2000000 & value1 and (0x2000000 & value4) == 0):
-        ccdCount = ccdCount + 1
-
-    return ccdCount
+def _kernel_core_count():
+    cores = set()
+    for topology in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology"):
+        try:
+            with open(topology + "/physical_package_id") as package, \
+                 open(topology + "/core_id") as core:
+                cores.add((package.read().strip(), core.read().strip()))
+        except OSError:
+            continue
+    return len(cores)
 
 def getCoreCount():
+    # The kernel knows which CPUs are online and how they are grouped; CPUID is the fallback.
+    cores = _kernel_core_count()
+    if cores:
+        return cores
+
     eax, ebx, ecx, edx = _cpuid(0x00000001)
     logicalCores = (ebx >> 16) & 0xFF
 
     eax, ebx, ecx, edx = _cpuid(0x8000001E)
     threadsPerCore = ((ebx >> 8) & 0xF) + 1
 
-    if threadsPerCore == 0:
-        return logicalCores
-
     return int(logicalCores / threadsPerCore)
+
+def ratio(value, divisor):
+    return value / divisor if divisor else 0.0
 
 def intToStr(val):
     return '{:c}{:c}{:c}{:c}' \
@@ -166,7 +172,7 @@ def getCoreVoltage(pm, cores):
             totalV = totalV + ((1.0 - sleepTime) * avgV) + (0.2 * sleepTime)
         i = i + 1
 
-    avgV = totalV / cores
+    avgV = ratio(totalV, cores)
 
     return read_float(pm, 0x02C), peakV, avgV
 
@@ -220,7 +226,7 @@ def parse_pm_table():
         tempC = read_float(pm, 0x014)
 
         edcA  = read_float(pm, 0x020)
-        edcU  = read_float(pm, 0x024) * (totalA / cores / 100)
+        edcU  = read_float(pm, 0x024) * ratio(totalA, cores) / 100
 
         CorP  = read_float(pm, 0x060)
         SoCP  = read_float(pm, 0x064)
@@ -235,9 +241,9 @@ def parse_pm_table():
         print("Temp:  {:4.2f} °C".format(tempC))
         print("Core:  {:4.4f} W".format(CorP))
         print("SoC:   {:4.2f} W / {:4.2f} A / {:4.6f} V".format(SoCP, SoCC, SoCV))
-        print("PPT:   {:4.2f} W / {:4.0f} W ({:4.2f}%)".format(pptU, pptW, (pptU / pptW * 100)))
-        print("TDC:   {:4.2f} A / {:4.0f} A ({:4.2f}%)".format(tdcU, tdcA, (tdcU / tdcA * 100)))
-        print("EDC:   {:4.2f} A / {:4.0f} A ({:4.2f}%)".format(edcU, edcA, (edcU / edcA * 100)))
+        print("PPT:   {:4.2f} W / {:4.0f} W ({:4.2f}%)".format(pptU, pptW, ratio(pptU, pptW) * 100))
+        print("TDC:   {:4.2f} A / {:4.0f} A ({:4.2f}%)".format(tdcU, tdcA, ratio(tdcU, tdcA) * 100))
+        print("EDC:   {:4.2f} A / {:4.0f} A ({:4.2f}%)".format(edcU, edcA, ratio(edcU, edcA) * 100))
         print("============================================\n")
 
         SoCV  = read_float(pm, 0x0B0)

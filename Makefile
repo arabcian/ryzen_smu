@@ -56,6 +56,13 @@ dkms-install:
 	if [ -z "$$status" ]; then \
 		$(MAKE) --no-print-directory dkms-stage DKMS_STAGE_DIR="$(DKMS_ROOT_PATH)" VERSION="$(VERSION)"; \
 		dkms add -m "$(MOD)" -v "$(VERSION)"; \
+	else \
+		for f in Makefile LICENSE *.c *.h; do \
+			cmp -s "$(CURDIR)/$$f" "$(DKMS_ROOT_PATH)/$$f" || { \
+				echo "$(MOD)/$(VERSION) is already registered from different sources: DKMS would keep the old build." >&2; \
+				echo "Run 'make dkms-uninstall' first, or change VERSION." >&2; \
+				exit 1; }; \
+		done; \
 	fi; \
 	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)")"; \
 	case "$$status" in \
@@ -77,4 +84,6 @@ checkmod:
 	lsmod | grep $(MOD)
 	cat /proc/modules | grep $(MOD)
 	cat /sys/kernel/$(MOD)_drv/drv_version
+	@echo "running srcversion:   $$(cat /sys/module/$(MOD)/srcversion)"
+	@echo "installed srcversion: $$(modinfo -F srcversion $(MOD))"
 	modinfo $(MOD)

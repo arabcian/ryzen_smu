@@ -124,12 +124,27 @@ class UserspaceTests(unittest.TestCase):
     def test_driver_control_and_transfer_results(self):
         smu = (ROOT / "smu.c").read_text()
         drv = (ROOT / "drv.c").read_text()
-        parts = [smu[smu.index("static struct {"):smu.index("// Both mutexes")]]
+        parts = [
+            smu[smu.index("static struct {"):smu.index("// Both mutexes")],
+            smu[smu.index("#define SMU_C2PMSG_START"):smu.index("int smu_smn_rw_address(")],
+        ]
         for source, signature in (
+            (smu, "enum smu_return_val smu_read_address("),
+            (smu, "static enum smu_return_val smu_write_address_raw("),
+            (smu, "enum smu_return_val smu_write_address("),
             (smu, "enum smu_return_val smu_send_command("),
+            (smu, "void smu_pm_invalidate("),
+            (smu, "static void pm_transfer_failed("),
             (smu, "u32 smu_update_pmtable_size("),
             (smu, "enum smu_return_val smu_read_pm_table("),
+            (drv, "static int raw_access_check("),
             (drv, "static long transaction_ioctl("),
+            (drv, "static void replace_legacy_owner("),
+            (drv, "static void clear_legacy_owners("),
+            (drv, "static ssize_t legacy_command_show("),
+            (drv, "static ssize_t legacy_command_store("),
+            (drv, "static ssize_t smu_args_show("),
+            (drv, "static ssize_t smu_args_store("),
             (drv, "static ssize_t smn_store("),
             (drv, "static ssize_t smn_show("),
             (drv, "static int set_timeout_attempts("),
@@ -173,6 +188,30 @@ esac
                 subprocess.run(command, cwd=ROOT, env=env, capture_output=True, check=True)
             calls = (path / "calls").read_text().splitlines()
             self.assertEqual((calls.count("add"), calls.count("build"), calls.count("install")), (1, 2, 1))
+
+    def test_dkms_install_refuses_to_reuse_a_version_with_other_sources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            source = path / "source"
+            source.mkdir()
+            for name in ("Makefile", "LICENSE", *(p.name for p in (*ROOT.glob("*.c"), *ROOT.glob("*.h")))):
+                (source / name).write_bytes((ROOT / name).read_bytes())
+            (source / "smu.c").write_text("/* older sources */\n")
+            fake = path / "dkms"
+            fake.write_text("""#!/bin/sh
+echo "$1" >> "$FIXTURE/calls"
+[ "$1" != status ] || echo 'ryzen_smu/0.3.0: added'
+[ "$1" = status ] || exit 99
+""")
+            fake.chmod(0o700)
+            env = dict(os.environ, PATH=f"{path}:/usr/bin:/bin", FIXTURE=temp)
+            run = subprocess.run(
+                ["make", "dkms-install", "TARGET=test", f"DKMS_ROOT_PATH={source}"],
+                cwd=ROOT, env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("different sources", run.stderr)
+            self.assertEqual((path / "calls").read_text().split(), ["status"])
 
 
 if __name__ == "__main__":

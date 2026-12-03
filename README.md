@@ -63,8 +63,7 @@ can also be accessed:
 - Raven Ridge ( Ryzen 2000[GEU] APU Series )
 - Raven Ridge 2
 
-When loaded, the driver exposes several files under sysfs which can only be read with root
-permissions (for obvious reasons) at the root path `/sys/kernel/ryzen_smu_drv`:
+When loaded, the driver exposes several files under `/sys/kernel/ryzen_smu_drv`:
 
 - `drv_version`
 - `version`
@@ -75,6 +74,12 @@ permissions (for obvious reasons) at the root path `/sys/kernel/ryzen_smu_drv`:
 - `hsmp_smu_cmd`
 - `smn`
 - `rsmu_cmd` (Not present on `Vangogh`)
+
+The raw sysfs files (`smu_args`, the command files, and `smn`) and
+`/dev/ryzen_smu` are root-only by default. Raw operations also require
+`CAP_SYS_RAWIO`. On Linux 5.4 and later, kernel lockdown denies these
+operations when it restricts PCI access. This applies to tools such as
+RyzenAdj and Centurion when they use these interfaces.
 
 For supported PM table models where RSMU is also supported, the following files are additionally
 exposed:
@@ -100,6 +105,11 @@ cd ryzen_smu
 
 sudo make dkms-install
 ```
+
+`dkms-install` stops if this version is already registered from different sources, because DKMS
+would keep the old build. Run `sudo make dkms-uninstall` first (or change `VERSION`), reboot or
+reload the module, and compare `cat /sys/module/ryzen_smu/srcversion` with
+`modinfo -F srcversion ryzen_smu`: they must match (`make checkmod` prints both).
 
 Proxmox users can download linux headers with the package `proxmox-default-headers` instead of `linux-headers-$(uname -r)`
 
@@ -277,11 +287,14 @@ Note: This file returns 2 characters of the 'Decimal' encoded index.
 
 #### `/sys/kernel/ryzen_smu_drv/rsmu_cmd` or `/sys/kernel/ryzen_smu_drv/mp1_smu_cmd` or `/sys/kernel/ryzen_smu_drv/hsmp_smu_cmd`
 
-This file allows the user to initiate an RSMU or MP1 SMU request. It accepts either an 8-bit or
+These files initiate RSMU, MP1, or HSMP requests. Each accepts either an 8-bit or
 32-bit command ID that is platform-dependent.
 
-When this file is read, it produces the result on the status of the operation, as a 32 bit
-little-endian encoded value.
+The same process must write all six words to `smu_args` before each command.
+If another process has since staged arguments, the command write returns
+`EBUSY`. A command without fresh arguments returns `ENODATA`. The submitting
+process can read the command status as a 32-bit little-endian value. Reading
+another process's status returns `EAGAIN`.
 
 The SMU returns the following possible values which indicate the result of a command execution:
 
@@ -319,10 +332,16 @@ When read from, it lists either:
 Note: All values sent to and read from this file must be in 6x 32-bit words encoded in little-endian
 order, arguments numbered from 1 to 6.
 
+Only the process that last wrote `smu_args` can read these values. If another
+process takes ownership, reads return `EAGAIN`. Use the ioctl for concurrent
+transactions from different threads in one process.
+
 #### `/sys/kernel/ryzen_smu_drv/smn`
 
-Allows reading and writing 32 bit values from the SMN address space. To perform an operation, write
-a value then read the file for the result.
+Allows reading and writing 32-bit values from the SMN address space. Write the
+request and read the result in the same process. If another process submits a
+request in between, the read returns `EAGAIN`. A read before any request
+returns `ENODATA`.
 
 The amount of bytes written indicates the operation performed:
 
@@ -331,7 +350,7 @@ The amount of bytes written indicates the operation performed:
 | 32           | Read      | Reads 32 bit address and returns the result                                  |
 | 64           | Write     | Writes the second 32-bit value to the address specified by the first 32 bits |
 
-Note: All values sent to and read from the device must are in little-endian binary format.
+All values use little-endian binary format.
 
 #### `/sys/kernel/ryzen_smu_drv/pm_table_size`
 
@@ -358,7 +377,13 @@ table from the SMU and the following chunks of the same pass return that snapsho
 pass is still between its first and last chunk, a new pass shares that snapshot instead of
 refreshing underneath it. An incomplete pass holds the snapshot for at most one second. If a
 refresh replaces its snapshot, the next chunk returns `EAGAIN`. Discard the partial result and
-restart from offset 0.
+restart from offset 0. A read that starts at a nonzero offset without a pass in progress begins a
+new pass and gets a fresh sample.
+
+Note: The driver asks the SMU for a new table at most every 50 ms, however many readers there are.
+After a failed refresh it stops asking for a while (250 ms, doubling up to 30 s) and returns `EIO`
+meanwhile. After resume from sleep the table's version and size are checked again before it is
+served; if they changed, reads fail with `EIO` until the module is reloaded.
 
 Note: This file is encoded directly by the SMU and contains an array of 32-bit floating point values
 whose structure is determined by the version of the table.
@@ -442,23 +467,34 @@ For Matisse & Vermeer processors, there are several commands that are known to w
 Commands may be executed either programatically using the library or under a shell by writing to the
 designated files.
 
-Example usage via shell:
+The following Python example runs from a shell and writes both sysfs files
+from one process. These settings reset on reboot.
 
 ```sh
-# Note: Does not persist across reboots
+sudo python3 - <<'PYTHON'
+from pathlib import Path
+from struct import pack, unpack
 
-# Set the running PPT to 142 W (argument in milliwatts)
-printf '%0*x' 48 142000 | fold -w 2 | tac | tr -d '\n' | xxd -r -p | sudo tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\x53' | sudo tee /sys/kernel/ryzen_smu_drv/rsmu_cmd
+sysfs = Path("/sys/kernel/ryzen_smu_drv")
 
-# Set the running TDC to 90 A (argument in milliamps)
-printf '%0*x' 48 90000 | fold -w 2 | tac | tr -d '\n' | xxd -r -p | sudo tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\x54' | sudo tee /sys/kernel/ryzen_smu_drv/rsmu_cmd
+def send_rsmu(opcode, value):
+    for name, payload in (
+        ("smu_args", pack("<6I", value, 0, 0, 0, 0, 0)),
+        ("rsmu_cmd", bytes([opcode])),
+    ):
+        with (sysfs / name).open("wb", buffering=0) as stream:
+            if stream.write(payload) != len(payload):
+                raise SystemExit(f"Short write to {name}")
+    with (sysfs / "rsmu_cmd").open("rb", buffering=0) as stream:
+        status, = unpack("<I", stream.read(4))
+    if status != 1:
+        raise SystemExit(f"RSMU command {opcode:#04x} returned {status:#04x}")
 
-# Set the running EDC to 140 A (argument in milliamps)
-printf '%0*x' 48 140000 | fold -w 2 | tac | tr -d '\n' | xxd -r -p | sudo tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\x55' | sudo tee /sys/kernel/ryzen_smu_drv/rsmu_cmd
-
-# Set the PBO Scalar to 2x
-# Calculation: 100 * scalar
-printf '%0*x' 48 200 | fold -w 2 | tac | tr -d '\n' | xxd -r -p | sudo tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\x58' | sudo tee /sys/kernel/ryzen_smu_drv/rsmu_cmd
+send_rsmu(0x53, 142_000)  # PPT in milliwatts
+send_rsmu(0x54, 90_000)   # TDC in milliamps
+send_rsmu(0x55, 140_000)  # EDC in milliamps
+send_rsmu(0x58, 200)      # PBO scalar, 100 * multiplier
+PYTHON
 ```
 
 As to the rest of the commands, we leave that as an exercise up to the user. :)

@@ -53,6 +53,12 @@ static struct {
   // Set once a PM table transfer has succeeded in this load.
   bool pm_transfer_ok;
 
+  // Consecutive failed PM table transfers, the time before which no new
+  //  transfer is attempted, and the status returned meanwhile.
+  u32 pm_fail_count;
+  unsigned long pm_retry_after;
+  enum smu_return_val pm_last_error;
+
   // Virtual addresses mapped to physical DRAM bases for PM table.
   u8 __iomem *pm_table_virt_addr;
   u8 __iomem *pm_table_virt_addr_alt;
@@ -78,6 +84,9 @@ static struct {
     .pm_dram_map_size_alt = 0,
     .pm_jiffies = 0,
     .pm_transfer_ok = false,
+    .pm_fail_count = 0,
+    .pm_retry_after = 0,
+    .pm_last_error = SMU_Return_OK,
 
     .pm_table_virt_addr = NULL,
     .pm_table_virt_addr_alt = NULL,
@@ -88,6 +97,32 @@ static struct {
 //  commands.
 static DEFINE_MUTEX(amd_pci_mutex);
 static DEFINE_MUTEX(amd_smu_mutex);
+
+#define SMU_C2PMSG_START 0x03B10000
+#define SMU_C2PMSG_END   0x03B11000
+
+// A dead or unreachable device answers config reads with all ones. That is a
+// transport failure, never a firmware response.
+#define SMU_PCI_ALL_ONES 0xFFFFFFFFu
+
+// Minimum time between PM table refreshes requested from the firmware and the
+// bounds of the retry backoff after consecutive failed transfers.
+#define PM_REFRESH_MIN_MS 50
+#define PM_RETRY_BASE_MS 250
+#define PM_RETRY_MAX_MS 30000
+
+static const char *smu_mailbox_name(enum smu_mailbox mailbox) {
+  switch (mailbox) {
+  case MAILBOX_TYPE_RSMU:
+    return "RSMU";
+  case MAILBOX_TYPE_MP1:
+    return "MP1";
+  case MAILBOX_TYPE_HSMP:
+    return "HSMP";
+  default:
+    return "unknown";
+  }
+}
 
 int smu_smn_rw_address(struct pci_dev *dev, u32 address, u32 *value,
                        int write) {
@@ -117,10 +152,24 @@ enum smu_return_val smu_read_address(struct pci_dev *dev, u32 address,
                                                      : SMU_Return_PCIFailed;
 }
 
-enum smu_return_val smu_write_address(struct pci_dev *dev, u32 address,
-                                      u32 value) {
+static enum smu_return_val smu_write_address_raw(struct pci_dev *dev,
+                                                  u32 address, u32 value) {
   return !smu_smn_rw_address(dev, address, &value, 1) ? SMU_Return_OK
                                                       : SMU_Return_PCIFailed;
+}
+
+enum smu_return_val smu_write_address(struct pci_dev *dev, u32 address,
+                                      u32 value) {
+  enum smu_return_val ret;
+
+  if (address < SMU_C2PMSG_START || address >= SMU_C2PMSG_END)
+    return smu_write_address_raw(dev, address, value);
+
+  // Serialize direct SMN writes to mailbox registers with SMU commands.
+  mutex_lock(&amd_smu_mutex);
+  ret = smu_write_address_raw(dev, address, value);
+  mutex_unlock(&amd_smu_mutex);
+  return ret;
 }
 
 void smu_args_init(smu_req_args_t *args, u32 value) {
@@ -135,8 +184,7 @@ void smu_args_init(smu_req_args_t *args, u32 value) {
 enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
                                      smu_req_args_t *args,
                                      enum smu_mailbox mailbox) {
-  u32 retries, tmp, i, rsp_addr, args_addr, cmd_addr;
-  enum smu_return_val ret;
+  u32 retries, tmp, i, rsp_addr, args_addr, cmd_addr, idle_rsp;
   smu_req_args_t output;
 
   // == Pick the correct mailbox address. ==
@@ -183,7 +231,8 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
   for (retries = READ_ONCE(smu_timeout_attempts); retries; retries--) {
     if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
       mutex_unlock(&amd_smu_mutex);
-      pr_warn("Failed to perform initial probe on SMU RSP!\n");
+      pr_warn_ratelimited("Failed to perform initial probe on %s SMU RSP!\n",
+                          smu_mailbox_name(mailbox));
 
       return SMU_Return_PCIFailed;
     }
@@ -196,42 +245,62 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
   //  a new command cannot be issued.
   if (!tmp) {
     mutex_unlock(&amd_smu_mutex);
-    pr_warn("SMU Service Request Failed: Timeout on initial wait for mailbox "
-            "availability.\n");
+    pr_warn_ratelimited("SMU Service Request Failed: Timeout on initial wait "
+                        "for %s mailbox availability.\n",
+                        smu_mailbox_name(mailbox));
 
     return SMU_Return_CommandTimeout;
   }
 
-  // Step 2: Write zero (0) to the RSP register.
-  ret = smu_write_address(dev, rsp_addr, 0);
-
-  // Step 3: Write the argument(s) into the argument register(s).
-  for (i = 0; ret == SMU_Return_OK && i < SMU_REQ_MAX_ARGS; i++)
-    ret = smu_write_address(dev, args_addr + (i * 4), args->args[i]);
-
-  // Step 4: Write the message Id into the Message ID register.
-  if (ret == SMU_Return_OK)
-    ret = smu_write_address(dev, cmd_addr, op);
-
-  if (ret != SMU_Return_OK) {
+  // Step 1.c: All ones is a failed PCI read, not an idle mailbox. Nothing was
+  //  written yet, so the mailbox is left as found.
+  if (tmp == SMU_PCI_ALL_ONES) {
     mutex_unlock(&amd_smu_mutex);
-    pr_warn("Failed to write the SMU mailbox for command 0x%x!\n", op);
+    pr_warn_ratelimited("SMU Service Request Failed: %s mailbox read back "
+                        "0x%x.\n",
+                        smu_mailbox_name(mailbox), tmp);
 
     return SMU_Return_PCIFailed;
   }
+
+  // Step 2: Write zero (0) to the RSP register.
+  idle_rsp = tmp;
+  if (smu_write_address_raw(dev, rsp_addr, 0) != SMU_Return_OK)
+    goto pci_failed;
+
+  // Step 3: Write the argument(s) into the argument register(s).
+  for (i = 0; i < SMU_REQ_MAX_ARGS; i++)
+    if (smu_write_address_raw(dev, args_addr + (i * 4), args->args[i]) !=
+        SMU_Return_OK)
+      goto restore_rsp;
+
+  // Step 4: Write the message Id into the Message ID register.
+  if (smu_write_address_raw(dev, cmd_addr, op) != SMU_Return_OK)
+    goto restore_rsp;
 
   // Step 5: Wait until the Response register is non-zero.
   tmp = 0;
   for (retries = READ_ONCE(smu_timeout_attempts); retries; retries--) {
     if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
       mutex_unlock(&amd_smu_mutex);
-      pr_warn("Failed to perform probe on SMU RSP!\n");
+      pr_warn_ratelimited("Failed to perform probe on %s SMU RSP!\n",
+                          smu_mailbox_name(mailbox));
 
       return SMU_Return_PCIFailed;
     }
     if (tmp)
       break;
     udelay(1);
+  }
+
+  // The command may have run, but the response is not a firmware answer.
+  if (tmp == SMU_PCI_ALL_ONES) {
+    mutex_unlock(&amd_smu_mutex);
+    pr_warn_ratelimited("SMU Service Request Failed: %s mailbox response read "
+                        "back 0x%x for command 0x%x.\n",
+                        smu_mailbox_name(mailbox), tmp, op);
+
+    return SMU_Return_PCIFailed;
   }
 
   // Step 6: If the Response register contains OK, then SMU has finished
@@ -244,9 +313,9 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
     // has frozen. Either way the command has timed out so indicate as such.
     if (!tmp) {
       pr_warn_ratelimited(
-          "SMU Service Request Failed: Timeout on command (0x%x) after %d "
+          "SMU Service Request Failed: Timeout on %s command (0x%x) after %d "
           "attempts.\n",
-          op, smu_timeout_attempts);
+          smu_mailbox_name(mailbox), op, smu_timeout_attempts);
 
       return SMU_Return_CommandTimeout;
     }
@@ -274,6 +343,17 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
       args->s.arg5);
 
   return SMU_Return_OK;
+
+restore_rsp:
+  // The command write failed or was never reached. Release the mailbox.
+  if (smu_write_address_raw(dev, rsp_addr, idle_rsp) != SMU_Return_OK)
+    pr_warn_ratelimited("Failed to restore the idle %s SMU response register.\n",
+                        smu_mailbox_name(mailbox));
+pci_failed:
+  mutex_unlock(&amd_smu_mutex);
+  pr_warn_ratelimited("Failed to write the %s SMU mailbox for command 0x%x!\n",
+                      smu_mailbox_name(mailbox), op);
+  return SMU_Return_PCIFailed;
 }
 
 int smu_resolve_cpu_class(struct pci_dev *dev) {
@@ -681,7 +761,7 @@ const char *getCodeName(enum smu_processor_codename codename) {
     return "Undefined";
   }
 }
-void smu_cleanup(void) {
+void smu_pm_invalidate(void) {
   // Unmap DRAM Base if required after SMU use.
   if (g_smu.pm_table_virt_addr) {
     iounmap(g_smu.pm_table_virt_addr);
@@ -693,9 +773,24 @@ void smu_cleanup(void) {
     g_smu.pm_table_virt_addr_alt = NULL;
   }
 
+  // Forget everything cached about the table so that the next read resolves
+  //  the base address, the version and the size again.
+  g_smu.pm_dram_base = 0;
+  g_smu.pm_dram_base_alt = 0;
+  g_smu.pm_dram_map_size = 0;
+  g_smu.pm_dram_map_size_alt = 0;
+  g_smu.pm_jiffies = 0;
+  g_smu.pm_transfer_ok = false;
+  g_smu.pm_fail_count = 0;
+  g_smu.pm_retry_after = 0;
+  g_smu.pm_last_error = SMU_Return_OK;
+}
+
+void smu_cleanup(void) {
+  smu_pm_invalidate();
+
   // Set SMU state to uninitialized, requiring a call to smu_init() again.
   g_smu.codename = CODENAME_UNDEFINED;
-  g_smu.pm_transfer_ok = false;
 }
 
 enum smu_processor_codename smu_get_codename(void) { return g_smu.codename; }
@@ -1338,6 +1433,27 @@ u32 smu_update_pmtable_size(u32 version) {
   return SMU_Return_OK;
 }
 
+// Records a failed PM table transfer and doubles the time before the next one
+// is attempted, up to PM_RETRY_MAX_MS.
+static void pm_transfer_failed(enum smu_return_val status) {
+  u32 delay = PM_RETRY_BASE_MS;
+  u32 i;
+
+  for (i = 0; i < g_smu.pm_fail_count && delay < PM_RETRY_MAX_MS; i++)
+    delay *= 2;
+  if (delay > PM_RETRY_MAX_MS)
+    delay = PM_RETRY_MAX_MS;
+  if (g_smu.pm_fail_count < U32_MAX)
+    g_smu.pm_fail_count++;
+
+  g_smu.pm_transfer_ok = false;
+  g_smu.pm_last_error = status;
+  g_smu.pm_retry_after = jiffies + msecs_to_jiffies(delay);
+  pr_warn_ratelimited("PM table transfer failed (0x%X), %u in a row, next "
+                      "attempt in %u ms\n",
+                      status, g_smu.pm_fail_count, delay);
+}
+
 enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
                                       size_t *len) {
   u32 ret, version, size;
@@ -1400,13 +1516,17 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
              g_smu.pm_dram_map_size, g_smu.pm_dram_map_size_alt);
   }
 
+  if (g_smu.pm_dram_map_size > PM_TABLE_MAX_SIZE ||
+      g_smu.pm_dram_map_size_alt >= g_smu.pm_dram_map_size)
+    return SMU_Return_InsufficientSize;
+
   // Validate output buffer size.
   // N.B. In the case of Picasso/RavenRidge 2, we include the secondary PM Table
   // size as well
   if (*len < g_smu.pm_dram_map_size) {
     pr_warn(
-        "Insufficient buffer size for PM table read: %lu < %d version: 0x%X",
-        *len, g_smu.pm_dram_map_size, version);
+        "Insufficient buffer size for PM table read: %zu < %u",
+        *len, g_smu.pm_dram_map_size);
 
     *len = g_smu.pm_dram_map_size;
     return SMU_Return_InsufficientSize;
@@ -1415,10 +1535,16 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
   // Clamp output size
   *len = g_smu.pm_dram_map_size;
 
-  // Check if we should tell the SMU to refresh the table via jiffies.
-  // Use a minimum interval of 1 ms.
+  // Failed transfers back off so that a firmware that keeps refusing is not
+  //  asked again by every reader. Until then the last error is returned.
+  if (g_smu.pm_fail_count && time_before(jiffies, g_smu.pm_retry_after))
+    return g_smu.pm_last_error;
+
+  // Check if we should tell the SMU to refresh the table via jiffies. The
+  //  interval bounds the refresh rate however many readers there are.
   if (!g_smu.pm_transfer_ok ||
-      time_after(jiffies, g_smu.pm_jiffies + msecs_to_jiffies(1))) {
+      time_after(jiffies,
+                 g_smu.pm_jiffies + msecs_to_jiffies(PM_REFRESH_MIN_MS))) {
     ret = smu_transfer_table_to_dram(dev);
     // Zen 4/5 SMUs (e.g. Granite Ridge on module reload, Shimada Peak after boot)
     // can transiently refuse TransferTableSmu2Dram with 0xFD (CmdRejectedPrereq)
@@ -1440,18 +1566,14 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
         pr_warn_ratelimited("PM table transfer refused (0x%X), %d retries\n",
                             ret, tries);
     }
+    if (ret == SMU_Return_OK && g_smu.pm_dram_map_size_alt)
+      ret = smu_transfer_2nd_table_to_dram(dev);
     if (ret != SMU_Return_OK) {
-      g_smu.pm_transfer_ok = false;
+      pm_transfer_failed(ret);
       return ret;
     }
 
-    if (g_smu.pm_dram_map_size_alt) {
-      ret = smu_transfer_2nd_table_to_dram(dev);
-      if (ret != SMU_Return_OK) {
-        g_smu.pm_transfer_ok = false;
-        return ret;
-      }
-    }
+    g_smu.pm_fail_count = 0;
     g_smu.pm_jiffies = jiffies;
     g_smu.pm_transfer_ok = true;
   }
@@ -1478,6 +1600,8 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
       if (g_smu.pm_table_virt_addr_alt == NULL) {
         pr_err("Failed to map DRAM alt base: %X (0x%X B)",
                g_smu.pm_dram_base_alt, g_smu.pm_dram_map_size_alt);
+        iounmap(g_smu.pm_table_virt_addr);
+        g_smu.pm_table_virt_addr = NULL;
         return SMU_Return_MappedError;
       }
     }
