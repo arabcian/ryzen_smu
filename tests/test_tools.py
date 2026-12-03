@@ -54,16 +54,16 @@ class ToolsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             node = Path(tmp, "device")
 
-            def bind(version, sample):
+            def bind(version, sample, size_width):
                 node.mkdir()
-                (node / "pm_table_size").write_bytes(struct.pack("<I", len(sample)))
+                (node / "pm_table_size").write_bytes(len(sample).to_bytes(size_width, "little"))
                 (node / "pm_table_version").write_bytes(struct.pack("<I", version))
                 (node / "pm_table").write_bytes(sample)
 
-            bind(1, b"old")
+            bind(1, b"old", 4)
             with pm_session(node) as (root, sample):
                 node.rename(Path(tmp, "old-device"))
-                bind(2, b"new")
+                bind(2, b"new", 8)
                 self.assertEqual((root / "pm_table_version").read_bytes(), struct.pack("<I", 1))
                 self.assertEqual(sample(), b"old")
             with pm_session(node) as (_, sample):

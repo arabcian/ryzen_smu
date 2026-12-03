@@ -1,5 +1,4 @@
 import os
-import struct
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -10,7 +9,13 @@ def pm_session(sysfs):
     directory = os.open(sysfs, os.O_DIRECTORY | os.O_RDONLY)
     try:
         root = Path(f"/proc/self/fd/{directory}")
-        size, = struct.unpack("<I", (root / "pm_table_size").read_bytes())
+        # The driver exposes a native size_t, which is 4 or 8 bytes on x86.
+        raw_size = (root / "pm_table_size").read_bytes()
+        if len(raw_size) not in (4, 8):
+            raise ValueError("Invalid PM table size field")
+        size = int.from_bytes(raw_size, "little")
+        if not size:
+            raise ValueError("Empty PM table")
         with (root / "pm_table").open("rb", buffering=0) as table:
             yield root, lambda: read_pm_snapshot(table, size)
     finally:
