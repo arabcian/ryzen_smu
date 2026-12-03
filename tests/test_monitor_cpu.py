@@ -60,7 +60,9 @@ class MonitorTests(unittest.TestCase):
               patch.object(monitor, "driver_loaded", return_value=True),
               patch.object(monitor, "pm_table_supported", return_value=True),
               patch.object(monitor, "read_file32", return_value=0x123456),
-              patch.object(monitor, "read_pm_table") as read):
+              patch.object(monitor, "pm_session") as session):
+            root, read = Path("."), session.return_value.read
+            session.return_value.__enter__.return_value = (root, read)
             with self.assertRaisesRegex(SystemExit, "0x123456"):
                 monitor.main()
             read.assert_not_called()

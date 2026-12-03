@@ -1,3 +1,4 @@
+#define time_after_eq(a, b) ((a) >= (b))
 /* Exercise the driver's actual callbacks against a simulated PCI device. */
 #include <assert.h>
 #include <errno.h>
@@ -67,6 +68,7 @@ static struct pid *current = &first_process;
 static u32 registers[16];
 unsigned int smu_timeout_attempts = 8;
 static pthread_mutex_t amd_smu_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t pm_table_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t transaction_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t legacy_command_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long transaction_generation = 1;
@@ -91,7 +93,7 @@ static int security_locked_down(int reason) {
     return lockdown ? -EPERM : 0;
 }
 
-static struct pid *task_tgid(struct pid *pid) { return pid; }
+static struct pid *task_pid(struct pid *pid) { return pid; }
 static struct pid *get_pid(struct pid *pid) {
     if (pid)
         pid->refs++;

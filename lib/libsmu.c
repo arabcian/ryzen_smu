@@ -33,20 +33,20 @@
 #define DRIVER_CLASS_PATH               "/sys/kernel/ryzen_smu_drv/"
 #define TRANSACTION_PATH                "/dev/ryzen_smu"
 
-#define DRIVER_VERSION_PATH             DRIVER_CLASS_PATH "drv_version"
-#define VERSION_PATH                    DRIVER_CLASS_PATH "version"
-#define IF_VERSION_PATH                 DRIVER_CLASS_PATH "mp1_if_version"
-#define CODENAME_PATH                   DRIVER_CLASS_PATH "codename"
+#define DRIVER_VERSION_PATH             "drv_version"
+#define VERSION_PATH                    "version"
+#define IF_VERSION_PATH                 "mp1_if_version"
+#define CODENAME_PATH                   "codename"
 
-#define SMN_PATH                        DRIVER_CLASS_PATH "smn"
-#define SMU_ARG_PATH                    DRIVER_CLASS_PATH "smu_args"
-#define RSMU_CMD_PATH                   DRIVER_CLASS_PATH "rsmu_cmd"
-#define MP1_SMU_CMD_PATH                DRIVER_CLASS_PATH "mp1_smu_cmd"
-#define HSMP_SMU_CMD_PATH               DRIVER_CLASS_PATH "hsmp_smu_cmd"
+#define SMN_PATH                        "smn"
+#define SMU_ARG_PATH                    "smu_args"
+#define RSMU_CMD_PATH                   "rsmu_cmd"
+#define MP1_SMU_CMD_PATH                "mp1_smu_cmd"
+#define HSMP_SMU_CMD_PATH               "hsmp_smu_cmd"
 
-#define PM_VERSION_PATH                 DRIVER_CLASS_PATH "pm_table_version"
-#define PM_SIZE_PATH                    DRIVER_CLASS_PATH "pm_table_size"
-#define PM_PATH                         DRIVER_CLASS_PATH "pm_table"
+#define PM_VERSION_PATH                 "pm_table_version"
+#define PM_SIZE_PATH                    "pm_table_size"
+#define PM_PATH                         "pm_table"
 
 /* Maximum driver version length defined as "255.255.255\n" */
 #define LIBSMU_MAX_DRIVER_VERSION_LEN   12
@@ -54,15 +54,18 @@
 /* Maximum is defined as: "255.255.255.255\n" */
 #define LIBSMU_MAX_SMU_VERSION_LEN      16
 
-static int try_open_path(const char* pathname, int mode, int* fd) {
-    *fd = open(pathname, mode | O_CLOEXEC);
+static pthread_mutex_t legacy_smn_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t legacy_command_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int try_open_path(int directory, const char* pathname, int mode, int* fd) {
+    *fd = openat(directory, pathname, mode | O_CLOEXEC);
     return *fd >= 0;
 }
 
 static void close_descriptors(smu_obj_t* obj) {
     int *fds[] = {
         &obj->fd_smn, &obj->fd_rsmu_cmd, &obj->fd_mp1_smu_cmd,
-        &obj->fd_hsmp_smu_cmd, &obj->fd_smu_args, &obj->fd_pm_table,
+        &obj->fd_hsmp_smu_cmd, &obj->fd_smu_args, &obj->fd_pm_table, &obj->fd_transaction,
     };
     int saved_errno = errno;
 
@@ -75,7 +78,7 @@ static void close_descriptors(smu_obj_t* obj) {
     errno = saved_errno;
 }
 
-static smu_return_val smu_init_parse(smu_obj_t* obj) {
+static smu_return_val smu_init_parse(smu_obj_t* obj, int directory) {
     unsigned int ver_maj, ver_min, ver_rev, ver_alt;
     int len, i, c, version_end;
     char rd_buf[1024];
@@ -84,7 +87,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     memset(rd_buf, 0, sizeof(rd_buf));
 
     // Verify the driver version is expected.
-    if (!try_open_path(DRIVER_VERSION_PATH, O_RDONLY, &tmp_fd))
+    if (!try_open_path(directory, DRIVER_VERSION_PATH, O_RDONLY, &tmp_fd))
         return SMU_Return_DriverNotPresent;
 
     ret = read(tmp_fd, rd_buf, LIBSMU_MAX_DRIVER_VERSION_LEN);
@@ -103,7 +106,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     obj->driver_version = ver_maj << 16 | ver_min << 8 | ver_rev;
 
     // The version of the SMU **MUST** be present.
-    if (!try_open_path(VERSION_PATH, O_RDONLY, &tmp_fd))
+    if (!try_open_path(directory, VERSION_PATH, O_RDONLY, &tmp_fd))
         return SMU_Return_DriverNotPresent;
 
     ret = read(tmp_fd, rd_buf, LIBSMU_MAX_SMU_VERSION_LEN);
@@ -140,7 +143,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     }
 
     // Codename must also be present.
-    if (!try_open_path(CODENAME_PATH, O_RDONLY, &tmp_fd))
+    if (!try_open_path(directory, CODENAME_PATH, O_RDONLY, &tmp_fd))
         return SMU_Return_DriverNotPresent;
 
     ret = read(tmp_fd, rd_buf, 3);
@@ -157,7 +160,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
         return SMU_Return_Unsupported;
 
     // MP1 version must also be present.
-    if (!try_open_path(IF_VERSION_PATH, O_RDONLY, &tmp_fd))
+    if (!try_open_path(directory, IF_VERSION_PATH, O_RDONLY, &tmp_fd))
         return SMU_Return_DriverNotPresent;
 
     // This only specifies an enumeration for the IF version.
@@ -172,7 +175,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
         return SMU_Return_RWError;
     obj->smu_if_version = ver_maj;
 
-    if (try_open_path(PM_VERSION_PATH, O_RDONLY, &tmp_fd)) {
+    if (try_open_path(directory, PM_VERSION_PATH, O_RDONLY, &tmp_fd)) {
         ret = read(tmp_fd, &obj->pm_table_version, sizeof(obj->pm_table_version));
         close(tmp_fd);
         if (ret != sizeof(obj->pm_table_version))
@@ -182,7 +185,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     }
 
     // If the PM table contains a version, a size file MUST exist.
-    if (!try_open_path(PM_SIZE_PATH, O_RDONLY, &tmp_fd))
+    if (!try_open_path(directory, PM_SIZE_PATH, O_RDONLY, &tmp_fd))
         return errno == ENOENT && !obj->pm_table_version ? SMU_Return_OK : SMU_Return_RWError;
 
     ret = read(tmp_fd, &obj->pm_table_size, sizeof(obj->pm_table_size));
@@ -219,24 +222,35 @@ smu_return_val smu_init(smu_obj_t* obj) {
         .fd_hsmp_smu_cmd = -1,
         .fd_smu_args = -1,
         .fd_pm_table = -1,
+        .fd_transaction = -1,
     };
 
     // Parse constants: SMU Version, Processor Codename, PM Table Size/Version
-    ret = smu_init_parse(obj);
-    if (ret != SMU_Return_OK)
+    int directory = open(DRIVER_CLASS_PATH, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0)
+        return SMU_Return_DriverNotPresent;
+
+    obj->fd_transaction = open(TRANSACTION_PATH, O_RDWR | O_CLOEXEC);
+    if (obj->fd_transaction < 0 && errno != ENOENT)
+        goto failed;
+    ret = smu_init_parse(obj, directory);
+    if (ret != SMU_Return_OK) {
+        close(directory);
+        close_descriptors(obj);
         return ret;
+    }
     format_fw_version(obj);
 
     // The driver must provide access to these files.
-    if (!try_open_path(SMN_PATH, O_RDWR, &obj->fd_smn) ||
-        !try_open_path(MP1_SMU_CMD_PATH, O_RDWR, &obj->fd_mp1_smu_cmd) ||
-        !try_open_path(HSMP_SMU_CMD_PATH, O_RDWR, &obj->fd_hsmp_smu_cmd) ||
-        !try_open_path(SMU_ARG_PATH, O_RDWR, &obj->fd_smu_args))
+    if (!try_open_path(directory, SMN_PATH, O_RDWR, &obj->fd_smn) ||
+        !try_open_path(directory, MP1_SMU_CMD_PATH, O_RDWR, &obj->fd_mp1_smu_cmd) ||
+        !try_open_path(directory, HSMP_SMU_CMD_PATH, O_RDWR, &obj->fd_hsmp_smu_cmd) ||
+        !try_open_path(directory, SMU_ARG_PATH, O_RDWR, &obj->fd_smu_args))
         goto failed;
 
     // RSMU is optionally supported for some codenames.
-    try_open_path(RSMU_CMD_PATH, O_RDWR, &obj->fd_rsmu_cmd);
-    if (obj->pm_table_size && !try_open_path(PM_PATH, O_RDONLY, &obj->fd_pm_table))
+    try_open_path(directory, RSMU_CMD_PATH, O_RDWR, &obj->fd_rsmu_cmd);
+    if (obj->pm_table_size && !try_open_path(directory, PM_PATH, O_RDONLY, &obj->fd_pm_table))
         goto failed;
 
     for (i = 0; i < SMU_MUTEX_COUNT; i++) {
@@ -249,11 +263,13 @@ smu_return_val smu_init(smu_obj_t* obj) {
         }
     }
 
+    close(directory);
     obj->init = 1;
 
     return SMU_Return_OK;
 
 failed:
+    close(directory);
     close_descriptors(obj);
     return SMU_Return_RWError;
 }
@@ -281,15 +297,10 @@ const char* smu_get_fw_version(smu_obj_t* obj) {
 
 /* Zero means the device was absent before submission and the legacy sysfs
  * path may be used. An ioctl error is final: the command may have run. */
-static int transact(struct ryzen_smu_transaction *tx) {
-    int fd = open(TRANSACTION_PATH, O_RDWR | O_CLOEXEC);
-    if (fd < 0)
-        return errno == ENOENT ? 0 : -1;
-    int rc = ioctl(fd, RYZEN_SMU_TRANSACTION, tx);
-    int saved_errno = errno;
-    close(fd);
-    errno = saved_errno;
-    return rc < 0 ? -1 : 1;
+static int transact(smu_obj_t *obj, struct ryzen_smu_transaction *tx) {
+    if (obj->fd_transaction < 0)
+        return 0;
+    return ioctl(obj->fd_transaction, RYZEN_SMU_TRANSACTION, tx) < 0 ? -1 : 1;
 }
 
 smu_return_val smu_read_smn_addr(smu_obj_t* obj, unsigned int address, unsigned int* result) {
@@ -300,7 +311,7 @@ smu_return_val smu_read_smn_addr(smu_obj_t* obj, unsigned int address, unsigned 
     if (!obj->init)
         return SMU_Return_Failed;
 
-    int native = transact(&tx);
+    int native = transact(obj, &tx);
     if (native < 0)
         return SMU_Return_RWError;
     if (native) {
@@ -308,7 +319,7 @@ smu_return_val smu_read_smn_addr(smu_obj_t* obj, unsigned int address, unsigned 
             *result = tx.args[0];
         return tx.status;
     }
-    pthread_mutex_lock(&obj->lock[SMU_MUTEX_SMN]);
+    pthread_mutex_lock(&legacy_smn_lock);
 
     lseek(obj->fd_smn, 0, SEEK_SET);
     ret = write(obj->fd_smn, &address, sizeof(address));
@@ -320,7 +331,7 @@ smu_return_val smu_read_smn_addr(smu_obj_t* obj, unsigned int address, unsigned 
     ret = read(obj->fd_smn, result, sizeof(*result));
 
 BREAK_OUT:
-    pthread_mutex_unlock(&obj->lock[SMU_MUTEX_SMN]);
+    pthread_mutex_unlock(&legacy_smn_lock);
 
     return ret == sizeof(unsigned int) ? SMU_Return_OK : SMU_Return_RWError;
 }
@@ -336,7 +347,7 @@ smu_return_val smu_write_smn_addr(smu_obj_t* obj, unsigned int address, unsigned
     if (!obj->init)
         return SMU_Return_Failed;
 
-    int native = transact(&tx);
+    int native = transact(obj, &tx);
     if (native)
         return native < 0 ? SMU_Return_RWError : tx.status;
 
@@ -345,7 +356,7 @@ smu_return_val smu_write_smn_addr(smu_obj_t* obj, unsigned int address, unsigned
     buffer[0] = address;
     buffer[1] = value;
 
-    pthread_mutex_lock(&obj->lock[SMU_MUTEX_SMN]);
+    pthread_mutex_lock(&legacy_smn_lock);
 
     if (lseek(obj->fd_smn, 0, SEEK_SET) >= 0 &&
         write(obj->fd_smn, buffer, sizeof(buffer)) == sizeof(buffer) &&
@@ -353,7 +364,7 @@ smu_return_val smu_write_smn_addr(smu_obj_t* obj, unsigned int address, unsigned
         read(obj->fd_smn, &status, sizeof(status)) == sizeof(status))
         ret = status;
 
-    pthread_mutex_unlock(&obj->lock[SMU_MUTEX_SMN]);
+    pthread_mutex_unlock(&legacy_smn_lock);
 
     return ret;
 }
@@ -387,7 +398,7 @@ smu_return_val smu_send_command(smu_obj_t* obj, unsigned int op, smu_arg_t* args
 
     struct ryzen_smu_transaction tx = { .kind = mailbox, .selector = op };
     memcpy(tx.args, args->args, sizeof(tx.args));
-    int native = transact(&tx);
+    int native = transact(obj, &tx);
     if (native < 0)
         return SMU_Return_RWError;
     if (native) {
@@ -395,7 +406,7 @@ smu_return_val smu_send_command(smu_obj_t* obj, unsigned int op, smu_arg_t* args
             memcpy(args->args, tx.args, sizeof(tx.args));
         return tx.status;
     }
-    pthread_mutex_lock(&obj->lock[SMU_MUTEX_CMD]);
+    pthread_mutex_lock(&legacy_command_lock);
 
     lseek(obj->fd_smu_args, 0, SEEK_SET);
     ret = write(obj->fd_smu_args, args->args, sizeof(*args));
@@ -432,7 +443,7 @@ smu_return_val smu_send_command(smu_obj_t* obj, unsigned int op, smu_arg_t* args
     }
 
 BREAK_OUT:
-    pthread_mutex_unlock(&obj->lock[SMU_MUTEX_CMD]);
+    pthread_mutex_unlock(&legacy_command_lock);
 
     return ret;
 }

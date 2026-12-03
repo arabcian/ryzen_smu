@@ -147,6 +147,7 @@ typedef struct {
     int                         fd_smu_args;
     int                         fd_pm_table;
     char                        fw_version[32];
+    int                         fd_transaction;
 
     pthread_mutex_t             lock[SMU_MUTEX_COUNT];
 } smu_obj_t;

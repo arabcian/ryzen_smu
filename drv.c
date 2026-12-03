@@ -124,8 +124,9 @@ static int raw_access_check(void) {
 #endif
 }
 
-/* Serialize transactions with device removal. The mailbox and SMN primitives
- * also serialize the underlying hardware access with existing sysfs users. */
+/* Raw hardware operations share this lock with complete PM transfers. */
+static DEFINE_MUTEX(pm_table_mutex);
+/* Serialize transactions with device removal. */
 static DEFINE_MUTEX(transaction_mutex);
 static unsigned long transaction_generation;
 static bool transaction_ready;
@@ -161,6 +162,7 @@ static long transaction_ioctl(struct file *file, unsigned int command, unsigned 
         ret = -ENODEV;
         goto out;
     }
+    mutex_lock(&pm_table_mutex);
     switch (tx.kind) {
     case RYZEN_SMU_RSMU:
     case RYZEN_SMU_MP1:
@@ -180,6 +182,7 @@ static long transaction_ioctl(struct file *file, unsigned int command, unsigned 
         ret = -EINVAL;
         break;
     }
+    mutex_unlock(&pm_table_mutex);
 out:
     mutex_unlock(&transaction_mutex);
     if (!ret && copy_to_user(user, &tx, sizeof(tx)))
@@ -230,8 +233,7 @@ static ssize_t codename_show(struct kobject *kobj, struct kobj_attribute *attr, 
 }
 
 /* Serialises readers of the shared table buffer. */
-static DEFINE_MUTEX(pm_table_mutex);
-static unsigned int pm_passes_open;      /* incomplete reads of the current generation */
+static bool pm_snapshot_valid;
 static unsigned long pm_last_refresh;    /* jiffies of the last refresh */
 static unsigned long pm_generation = 1;
 static bool pm_table_stale;              /* location, size and version must be re-checked */
@@ -281,9 +283,8 @@ static int pm_table_refresh(void) {
  * serves it in page-sized chunks and, because .size is set before the file is created, clamps every
  * read to the table. Readers start at offset 0 and read until they have pm_table_size bytes (see
  * lib/libsmu.c): the read at offset 0 refreshes the table from the SMU, the following chunks of the
- * same pass serve that snapshot. So that overlapping readers do not tear each other's passes, the
- * snapshot is held for up to one second while a pass is incomplete. After a refresh, a
- * continuation from the old generation returns -EAGAIN so the reader can restart at offset 0. */
+ * same pass serve that snapshot. Readers starting within one firmware refresh interval share a snapshot.
+ * A continuation after replacement returns -EAGAIN so the reader can restart at offset 0. */
 static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_CONST struct bin_attribute *attr,
                              char *buf, loff_t off, size_t count) {
     struct seq_file *seq = filp->private_data;
@@ -309,19 +310,17 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
     /* A read that does not continue a pass of this file starts one, wherever it begins, so a
      * nonzero first offset can't be served from a snapshot nobody refreshed. */
     if (off == 0 || !reader_generation) {
-        if (reader_generation == pm_generation && pm_passes_open)
-            pm_passes_open--;
-        reader_generation = 0;
         of->priv = NULL;
 
-        if (!pm_passes_open || pm_table_stale || time_after_eq(jiffies, pm_last_refresh + HZ)) {
+        if (!pm_snapshot_valid || pm_table_stale ||
+            time_after_eq(jiffies, pm_last_refresh + msecs_to_jiffies(PM_REFRESH_MIN_MS))) {
             err = pm_table_refresh();
             if (err) {
                 mutex_unlock(&pm_table_mutex);
                 return err;
             }
             pm_last_refresh = jiffies;
-            pm_passes_open = 0;
+            pm_snapshot_valid = true;
             if (++pm_generation == 0)
                 pm_generation = 1;
         }
@@ -331,14 +330,7 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
     }
 
     memcpy(buf, g_driver.pm_table + off, count);
-    if (off + count == size) {
-        if (reader_generation && pm_passes_open)
-            pm_passes_open--;
-        of->priv = NULL;
-    } else if (!reader_generation) {
-        pm_passes_open++;
-        of->priv = (void *)pm_generation;
-    }
+    of->priv = off + count == size ? NULL : (void *)pm_generation;
     mutex_unlock(&pm_table_mutex);
     return count;
 }
@@ -365,7 +357,7 @@ static ssize_t pm_table_size_show(struct kobject *kobj, struct kobj_attribute *a
 
 static DEFINE_MUTEX(legacy_command_mutex);
 
-/* Hold a reference to the process identity so PID reuse can't transfer ownership. */
+/* Hold a reference to the thread identity so PID reuse can't transfer ownership. */
 static void replace_legacy_owner(struct pid **owner, struct pid *pid) {
     struct pid *previous = *owner;
 
@@ -387,7 +379,7 @@ static ssize_t legacy_command_show(struct kobject *kobj, struct kobj_attribute *
     mutex_lock(&legacy_command_mutex);
     if (!g_driver.smu_owner)
         ret = -ENODATA;
-    else if (g_driver.smu_owner != task_tgid(current))
+    else if (g_driver.smu_owner != task_pid(current))
         ret = -EAGAIN;
     else if (g_driver.smu_args_pending)
         ret = -ENODATA;
@@ -415,13 +407,15 @@ static ssize_t legacy_command_store(const char *buff, size_t count, enum smu_mai
     mutex_lock(&legacy_command_mutex);
     if (!g_driver.smu_owner)
         ret = -ENODATA;
-    else if (g_driver.smu_owner != task_tgid(current))
+    else if (g_driver.smu_owner != task_pid(current))
         ret = -EBUSY;
     else if (!g_driver.smu_args_pending)
         ret = -ENODATA;
     else {
         g_driver.smu_args_pending = false;
+        mutex_lock(&pm_table_mutex);
         g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, mailbox);
+        mutex_unlock(&pm_table_mutex);
         ret = count;
     }
     mutex_unlock(&legacy_command_mutex);
@@ -448,7 +442,7 @@ static ssize_t smu_args_show(struct kobject *kobj, struct kobj_attribute *attr, 
     mutex_lock(&legacy_command_mutex);
     if (!g_driver.smu_owner)
         ret = -ENODATA;
-    else if (g_driver.smu_owner != task_tgid(current))
+    else if (g_driver.smu_owner != task_pid(current))
         ret = -EAGAIN;
     else {
         memcpy(buff, g_driver.smu_args.args, sizeof(g_driver.smu_args.args));
@@ -467,7 +461,7 @@ static ssize_t smu_args_store(struct kobject *kobj, struct kobj_attribute *attr,
         return -EINVAL;
 
     mutex_lock(&legacy_command_mutex);
-    replace_legacy_owner(&g_driver.smu_owner, task_tgid(current));
+    replace_legacy_owner(&g_driver.smu_owner, task_pid(current));
     g_driver.smu_args_pending = true;
     memcpy(g_driver.smu_args.args, buff, count);
     mutex_unlock(&legacy_command_mutex);
@@ -483,7 +477,7 @@ static ssize_t smn_show(struct kobject *kobj, struct kobj_attribute *attr, char 
     mutex_lock(&legacy_command_mutex);
     if (!g_driver.smn_owner)
         ret = -ENODATA;
-    else if (g_driver.smn_owner != task_tgid(current))
+    else if (g_driver.smn_owner != task_pid(current))
         ret = -EAGAIN;
     else if (g_driver.smn_result < 0)
         ret = g_driver.smn_result;
@@ -508,6 +502,7 @@ static ssize_t smn_store(struct kobject *kobj, struct kobj_attribute *attr, cons
         return -EINVAL;
     memcpy(&address, buff, sizeof(address));
     mutex_lock(&legacy_command_mutex);
+    mutex_lock(&pm_table_mutex);
     if (count == sizeof(address)) {
         status = smu_read_address(g_driver.device, address, &value);
     } else {
@@ -515,7 +510,8 @@ static ssize_t smn_store(struct kobject *kobj, struct kobj_attribute *attr, cons
         status = smu_write_address(g_driver.device, address, value);
         value = status;
     }
-    replace_legacy_owner(&g_driver.smn_owner, task_tgid(current));
+    mutex_unlock(&pm_table_mutex);
+    replace_legacy_owner(&g_driver.smn_owner, task_pid(current));
     g_driver.smn_result = status == SMU_Return_OK ? (s64)value : -EIO;
     mutex_unlock(&legacy_command_mutex);
     return status == SMU_Return_OK ? (ssize_t)count : -EIO;
@@ -569,7 +565,7 @@ static void reset_pm_state(void) {
     mutex_lock(&pm_table_mutex);
     g_driver.pm_table_version = 0;
     g_driver.pm_table_read_size = PM_TABLE_MAX_SIZE;
-    pm_passes_open = 0;
+    pm_snapshot_valid = false;
     pm_last_refresh = 0;
     pm_table_stale = false;
     pm_revalidate_after = 0;
@@ -803,7 +799,7 @@ static int ryzen_smu_resume(struct device *dev) {
     mutex_lock(&pm_table_mutex);
     pm_table_stale = true;
     pm_revalidate_after = 0;
-    pm_passes_open = 0;
+    pm_snapshot_valid = false;
     if (++pm_generation == 0)
         pm_generation = 1;
     mutex_unlock(&pm_table_mutex);

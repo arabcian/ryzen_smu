@@ -4,8 +4,10 @@ import os
 import sys
 import struct
 import subprocess
+import tempfile
+from pathlib import Path
 from time import sleep
-from pm_table import read_pm_snapshot
+from pm_table import pm_session
 from processor import read_codename
 
 FS_PATH = "/sys/kernel/ryzen_smu_drv/"
@@ -27,44 +29,18 @@ def pm_table_supported():
     return os.path.isfile(PM_PATH)
 
 
-def read_pm_table():
-    try:
-        return read_pm_snapshot(PM_PATH)
-    except OSError:
-        return False
-
-
-def read_file32(file):
-    try:
-        with open(file, "rb") as fp:
-            result = fp.read(4)
-            result = struct.unpack("<I", result)[0]
-            fp.close()
-    except:
-        return False
-
-    return result
-
-
-def dump(prefix, codename, version, idx):
-    BASEDIR = "./pm_dumps"
-
-    if os.path.exists(BASEDIR) == False:
-        os.mkdir(BASEDIR)
-
-    # [BASEDIR]/[prefix]_[codename]_[version]_[idx].bin
-    pathname = BASEDIR + "/{:s}_{:s}_{:08x}_{:d}.bin".format(
-        prefix, codename.replace(" ", "_").lower(), version, idx
-    )
-
-    try:
-        print("Writing file: {0} ...".format(pathname))
-        with open(pathname, "wb+") as fp:
-            fp.write(read_pm_table())
-            fp.close()
-    except:
-        print("Failed to write file: {0}".format(pathname))
-        exit(5)
+def dump(directory, read_sample, prefix, codename, version, idx):
+    filename = f"{prefix}_{codename.replace(' ', '_').lower()}_{version:08x}_{idx}.bin"
+    sample = read_sample()
+    target = directory / filename
+    print(f"Writing file: {target} ...")
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
+        try:
+            temp.write(sample)
+            temp.close()
+            os.replace(temp.name, target)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
 
 
 def findBenchPath():
@@ -107,26 +83,26 @@ def dumperPreInit():
         print("PM Tables are not supported for this model of processor.")
         exit(3)
 
-    codename = read_codename(CN_PATH)
-
-    if codename == False:
-        print("Unable to retrieve the processor codename")
-        exit(4)
-
-    version = read_file32(PMV_PATH)
-
-    if version == False:
-        version = 0
-
-    tester, testerPath = findBenchPath()
-    return [codename, version, tester, testerPath]
+    return findBenchPath()
 
 
 def main():
+    tester, tester_path = dumperPreInit()
+    with pm_session(FS_PATH) as (root, read_sample):
+        codename = read_codename(root / "codename")
+        try:
+            version, = struct.unpack("<I", (root / "pm_table_version").read_bytes())
+        except FileNotFoundError:
+            version = 0
+        base = Path("pm_dumps")
+        base.mkdir(exist_ok=True)
+        directory = Path(tempfile.mkdtemp(prefix="session-", dir=base))
+        collect(directory, read_sample, codename, version, tester, tester_path)
+
+
+def collect(directory, read_sample, codename, version, tester, testerPath):
     SAMPLES = 15
     DELAY = 1
-
-    codename, version, tester, testerPath = dumperPreInit()
 
     print("Code Name: {0}".format(codename))
     print("PM Table Version: 0x{:08X}".format(version))
@@ -136,7 +112,7 @@ def main():
 
     i = 0
     while i < SAMPLES:
-        dump("idle", codename, version, i)
+        dump(directory, read_sample, "idle", codename, version, i)
         i = i + 1
         sleep(DELAY)
 
@@ -149,7 +125,7 @@ def main():
                 for i in range(SAMPLES):
                     if worker.poll() is not None:
                         raise RuntimeError("Compression workload exited before sampling finished")
-                    dump("load", codename, version, i)
+                    dump(directory, read_sample, "load", codename, version, i)
                     sleep(DELAY)
             finally:
                 worker.terminate()

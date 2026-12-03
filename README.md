@@ -290,11 +290,11 @@ Note: This file returns 2 characters of the 'Decimal' encoded index.
 These files initiate RSMU, MP1, or HSMP requests. Each accepts either an 8-bit or
 32-bit command ID that is platform-dependent.
 
-The same process must write all six words to `smu_args` before each command.
-If another process has since staged arguments, the command write returns
+The same thread must write all six words to `smu_args` before each command.
+If another thread has since staged arguments, the command write returns
 `EBUSY`. A command without fresh arguments returns `ENODATA`. The submitting
-process can read the command status as a 32-bit little-endian value. Reading
-another process's status returns `EAGAIN`.
+thread can read the command status as a 32-bit little-endian value. Reading
+another thread's status returns `EAGAIN`.
 
 The SMU returns the following possible values which indicate the result of a command execution:
 
@@ -332,14 +332,14 @@ When read from, it lists either:
 Note: All values sent to and read from this file must be in 6x 32-bit words encoded in little-endian
 order, arguments numbered from 1 to 6.
 
-Only the process that last wrote `smu_args` can read these values. If another
-process takes ownership, reads return `EAGAIN`. Use the ioctl for concurrent
+Only the thread that last wrote `smu_args` can read these values. If another
+thread takes ownership, reads return `EAGAIN`. Use the ioctl for concurrent
 transactions from different threads in one process.
 
 #### `/sys/kernel/ryzen_smu_drv/smn`
 
 Allows reading and writing 32-bit values from the SMN address space. Write the
-request and read the result in the same process. If another process submits a
+request and read the result in the same thread. If another thread submits a
 request in between, the read returns `EAGAIN`. A read before any request
 returns `ENODATA`.
 
@@ -372,13 +372,9 @@ Note: File is a 32 bit word encoded in little-endian binary order.
 On supported platforms, this file contains the PM table for the processor, as updated by the SMU.
 
 Note: The file is a binary attribute served in page-sized chunks. Start at offset 0 and read until
-`pm_table_size` bytes have been received (`libsmu` does this); the read at offset 0 refreshes the
-table from the SMU and the following chunks of the same pass return that snapshot. While another
-pass is still between its first and last chunk, a new pass shares that snapshot instead of
-refreshing underneath it. An incomplete pass holds the snapshot for at most one second. If a
-refresh replaces its snapshot, the next chunk returns `EAGAIN`. Discard the partial result and
-restart from offset 0. A read that starts at a nonzero offset without a pass in progress begins a
-new pass and gets a fresh sample.
+`pm_table_size` bytes have been received (`libsmu` does this); a new pass uses the sample cached for the current 50 ms refresh interval.
+Continuations read that snapshot. If another reader refreshes it, the next chunk returns
+`EAGAIN`. Discard the partial result and restart from offset 0.
 
 Note: The driver asks the SMU for a new table at most every 50 ms, however many readers there are.
 After a failed refresh it stops asking for a while (250 ms, doubling up to 30 s) and returns `EIO`

@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <sys/stat.h>
 #include <string.h>
 #include <unistd.h>
 #include "libsmu.h"
@@ -89,11 +90,18 @@ int main(int argc, char **argv) {
         assert(result == SMU_Return_OK);
 
     if (strcmp(test, "fd-zero") == 0) {
-        assert(object.fd_smn == STDIN_FILENO);
+        /* The temporary directory descriptor held fd 0 during init. */
+        assert(dup2(object.fd_smn, STDIN_FILENO) == STDIN_FILENO);
+        close(object.fd_smn);
+        object.fd_smn = STDIN_FILENO;
         assert(fcntl(object.fd_smn, F_GETFD) != -1);
     }
 
     if (strcmp(test, "transaction") == 0) {
+        /* Replacing the pathname must not redirect the existing object. */
+        assert(unlink("transaction") == 0);
+        struct stat pinned;
+        assert(fstat(object.fd_transaction, &pinned) == 0 && pinned.st_nlink == 0);
         smu_arg_t args = {.args = {3}};
         unsigned int value = 0;
         assert(smu_send_command(&object, 1, &args, SMU_TYPE_MP1) == SMU_Return_OK);

@@ -5,7 +5,7 @@ import os
 import sys
 import struct
 from time import sleep
-from pm_table import read_pm_snapshot
+from pm_table import pm_session
 from transaction import transact
 from processor import read_codename
 
@@ -75,9 +75,6 @@ def read_smn_addr(addr):
         return 0
     
     return value
-
-def read_pm_table():
-    return read_pm_snapshot(PM_PATH)
 
 def read_float(buffer, offset):
     return struct.unpack("@f", buffer[offset:(offset + 4)])[0]
@@ -176,8 +173,8 @@ def getCoreVoltage(pm, cores):
 
     return read_float(pm, 0x02C), peakV, avgV
 
-def parse_pm_table():
-    codename = read_codename(CN_PATH)
+def parse_pm_table(root, read_pm_table):
+    codename = read_codename(root / "codename")
     ccds     = getCCDCount()
     cores    = getCoreCount()
     model    = getCpuModel()
@@ -344,18 +341,19 @@ def main():
     if not pm_table_supported():
         sys.exit("PM Table: Unsupported")
 
-    version = read_file32(PMT_PATH)
-    if version == 0x621202:
-        while True:
-            frame = format_fire_range(read_pm_table())
-            print("\033cPM table 0x621202\n" + frame, flush=True)
-            sleep(1)
-    elif version == 0x240903:
-        global _cpuid
-        _cpuid = cpuid.CPUID()
-        parse_pm_table()
-    else:
-        sys.exit(f"Unsupported PM table version: 0x{version:06x}")
+    with pm_session(FS_PATH) as (root, read_pm_table):
+        version = read_file32(root / "pm_table_version")
+        if version == 0x621202:
+            while True:
+                frame = format_fire_range(read_pm_table())
+                print("\033cPM table 0x621202\n" + frame, flush=True)
+                sleep(1)
+        elif version == 0x240903:
+            global _cpuid
+            _cpuid = cpuid.CPUID()
+            parse_pm_table(root, read_pm_table)
+        else:
+            sys.exit(f"Unsupported PM table version: 0x{version:06x}")
 
 
 if __name__ == "__main__":

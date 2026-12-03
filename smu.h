@@ -135,6 +135,7 @@ typedef union {
 } smu_req_args_t;
 
 /* Parameters for SMU execution. */
+#define PM_REFRESH_MIN_MS 50
 extern uint smu_timeout_attempts;
 
 /**

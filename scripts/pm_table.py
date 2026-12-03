@@ -1,16 +1,34 @@
 import os
+import struct
+from contextlib import contextmanager
+from pathlib import Path
 
 
-def read_pm_snapshot(path):
-    """Keep only complete PM snapshots, reopening after a stale chunk."""
+@contextmanager
+def pm_session(sysfs):
+    """Pin the directory so metadata and samples belong to one driver instance."""
+    directory = os.open(sysfs, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        root = Path(f"/proc/self/fd/{directory}")
+        size, = struct.unpack("<I", (root / "pm_table_size").read_bytes())
+        with (root / "pm_table").open("rb", buffering=0) as table:
+            yield root, lambda: read_pm_snapshot(table, size)
+    finally:
+        os.close(directory)
+
+
+def read_pm_snapshot(table, size):
+    """Restart a stale sample on the same open file."""
     for attempt in range(3):
+        table.seek(0)
+        snapshot = bytearray()
         try:
-            with open(path, "rb", buffering=0) as file:
-                # FileIO.readall() can return partial data when the kernel reports EAGAIN.
-                snapshot = bytearray()
-                while chunk := os.read(file.fileno(), 8192):
-                    snapshot.extend(chunk)
-                return bytes(snapshot)
+            while len(snapshot) < size:
+                chunk = os.read(table.fileno(), size - len(snapshot))
+                if not chunk:
+                    raise OSError("Incomplete PM table")
+                snapshot.extend(chunk)
+            return bytes(snapshot)
         except BlockingIOError:
             if attempt == 2:
                 raise
