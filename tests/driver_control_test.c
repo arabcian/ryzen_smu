@@ -1,3 +1,4 @@
+#define time_after_eq(a, b) ((a) >= (b))
 /* Exercise the driver's actual callbacks against a simulated PCI device. */
 #include <assert.h>
 #include <errno.h>
@@ -14,7 +15,13 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t s64;
 struct pci_dev { int unused; };
-struct pid { unsigned int refs; };
+struct pid { unsigned int refs; bool exited; };
+#define GFP_KERNEL 0
+#define PIDTYPE_PID 0
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define kzalloc(size, flags) calloc(1, size)
+#define kfree free
 struct kobject;
 struct kobj_attribute;
 struct file { unsigned int f_mode; void *private_data; };
@@ -34,7 +41,9 @@ struct kernel_param { void *arg; };
 #define pr_err(...)
 #define pr_warn_ratelimited(...)
 #define udelay(n) ((void)(n))
-#define msleep(n) ((void)(n))
+static void mock_sleep(unsigned int ms);
+#define msleep(n) mock_sleep(n)
+#define lockdep_assert_held(lock) ((void)(lock))
 #define mutex_lock pthread_mutex_lock
 #define mutex_unlock pthread_mutex_unlock
 #define READ_ONCE(v) (v)
@@ -62,23 +71,18 @@ static bool check_smn_lock;
 static bool rawio = true, lockdown;
 static unsigned int pci_accesses;
 static struct pid first_process, second_process;
-static struct pid *current = &first_process;
+static _Thread_local struct pid *current;
 #define MAILBOX_BASE 0x03B10000
 static u32 registers[16];
 unsigned int smu_timeout_attempts = 8;
 static pthread_mutex_t amd_smu_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t smu_hardware_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t transaction_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t legacy_command_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long transaction_generation = 1;
 static bool transaction_ready = true;
 static struct {
     struct pci_dev *device;
-    struct pid *smn_owner;
-    s64 smn_result;
-    struct pid *smu_owner;
-    bool smu_args_pending;
-    smu_req_args_t smu_args;
-    u32 smu_rsp;
 } g_driver;
 
 static bool capable(int capability) {
@@ -91,7 +95,10 @@ static int security_locked_down(int reason) {
     return lockdown ? -EPERM : 0;
 }
 
-static struct pid *task_tgid(struct pid *pid) { return pid; }
+static struct pid *pid_task(struct pid *pid, int type) {
+    return pid->exited ? NULL : pid;
+}
+static struct pid *task_pid(struct pid *pid) { return pid; }
 static struct pid *get_pid(struct pid *pid) {
     if (pid)
         pid->refs++;
@@ -157,6 +164,23 @@ enum smu_return_val smu_transfer_2nd_table_to_dram(struct pci_dev *dev) {
 
 #include "driver_control.inc"
 
+static unsigned int pm_retry_sleep_ms;
+
+static void mock_sleep(unsigned int ms) {
+    assert(pthread_mutex_trylock(&smu_hardware_mutex) == 0);
+    pthread_mutex_unlock(&smu_hardware_mutex);
+    pm_retry_sleep_ms += ms;
+}
+
+static enum smu_return_val read_pm_table(unsigned char *table, size_t *len) {
+    enum smu_return_val ret;
+
+    smu_lock_hardware();
+    ret = smu_read_pm_table(NULL, table, len);
+    smu_unlock_hardware();
+    return ret;
+}
+
 static void *send_transactions(void *arg) {
     struct file file = { FMODE_WRITE, (void *)1 };
     u32 start = (uintptr_t)arg;
@@ -167,6 +191,38 @@ static void *send_transactions(void *arg) {
         assert(!transaction_ioctl(&file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx));
         assert(tx.status == SMU_Return_OK && tx.args[0] == i + 1);
     }
+    return NULL;
+}
+
+static pthread_barrier_t legacy_round;
+
+static void *send_legacy_transactions(void *arg) {
+    u32 slot = (uintptr_t)arg;
+    u32 op = 1;
+    struct pid pid = {0};
+
+    current = &pid;
+    for (u32 i = 0; i < 40; ++i) {
+        u32 input = slot * 100 + i;
+        smu_req_args_t args = {.args = {input}};
+        u32 status;
+
+        assert(smu_args_store(NULL, NULL, (char *)&args, sizeof(args)) == sizeof(args));
+        pthread_barrier_wait(&legacy_round);
+        assert(legacy_command_store((char *)&op, sizeof(op), MAILBOX_TYPE_MP1) == sizeof(op));
+        pthread_barrier_wait(&legacy_round);
+        assert(legacy_command_show(NULL, NULL, (char *)&status) == sizeof(status));
+        assert(status == SMU_Return_OK);
+        assert(smu_args_show(NULL, NULL, (char *)&args) == sizeof(args));
+        assert(args.args[0] == input + 1);
+    }
+
+    pthread_barrier_wait(&legacy_round);
+    /* Keep the synthetic pid alive until both workers have finished. */
+    if (slot == 0)
+        clear_legacy_clients();
+    pthread_barrier_wait(&legacy_round);
+    assert(pid.refs == 0);
     return NULL;
 }
 
@@ -200,22 +256,24 @@ int main(void) {
     u32 legacy_status;
     struct kernel_param param = {&smu_timeout_attempts};
 
+    current = &first_process;
+
     /* A failed transfer must not make an immediate retry look fresh, and a retry must wait out the
      * backoff without reaching the SMU again. */
     g_smu.codename = CODENAME_CASTLEPEAK;
     transfer_status = SMU_Return_Failed;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_Failed);
+    assert(read_pm_table(table, &len) == SMU_Return_Failed);
     assert(transfers == 1 && len == 0x518);
     transfer_status = SMU_Return_OK;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_Failed && transfers == 1);
+    assert(read_pm_table(table, &len) == SMU_Return_Failed && transfers == 1);
     jiffies += 250;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && transfers == 2);
+    assert(read_pm_table(table, &len) == SMU_Return_OK && transfers == 2);
     assert(g_smu.pm_fail_count == 0);
 
     /* Readers inside the refresh interval share one transfer. */
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && transfers == 2);
+    assert(read_pm_table(table, &len) == SMU_Return_OK && transfers == 2);
     jiffies += 51;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && transfers == 3);
+    assert(read_pm_table(table, &len) == SMU_Return_OK && transfers == 3);
 
     /* Consecutive failures double the wait up to the cap, and a success clears it. */
     transfer_status = SMU_Return_Failed;
@@ -223,35 +281,43 @@ int main(void) {
         jiffies += 60;
         if (i)
             jiffies += 30000;
-        assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_Failed);
+        assert(read_pm_table(table, &len) == SMU_Return_Failed);
         assert(g_smu.pm_retry_after == jiffies + wait);
         jiffies += wait - 1;
-        assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_Failed);
+        assert(read_pm_table(table, &len) == SMU_Return_Failed);
     }
     assert(g_smu.pm_fail_count == 10 && transfers == 13);
     transfer_status = SMU_Return_OK;
     jiffies += 30000;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && g_smu.pm_fail_count == 0);
+    assert(read_pm_table(table, &len) == SMU_Return_OK && g_smu.pm_fail_count == 0);
 
     g_smu.pm_dram_map_size_alt = 4;
     g_smu.pm_dram_base_alt = 0x2000;
     g_smu.pm_table_virt_addr = NULL;
     jiffies += 60;
     fail_secondary = true;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_Failed);
+    assert(read_pm_table(table, &len) == SMU_Return_Failed);
     fail_secondary = false;
     jiffies += 250;
     fail_secondary_map = true;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_MappedError);
+    assert(read_pm_table(table, &len) == SMU_Return_MappedError);
     assert(!g_smu.pm_table_virt_addr && unmaps == 1);
     fail_secondary_map = false;
     memset(dram + 0x1000, 0xa5, 4);
     secondary_transfers = 0;
     jiffies += 60;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && secondary_transfers == 1);
+    assert(read_pm_table(table, &len) == SMU_Return_OK && secondary_transfers == 1);
     assert(memcmp(table + len - 4, dram + 0x1000, 4) == 0);
     g_smu.pm_dram_map_size_alt = g_smu.pm_dram_map_size;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_InsufficientSize);
+    assert(read_pm_table(table, &len) == SMU_Return_InsufficientSize);
+
+    g_smu.pm_dram_map_size_alt = 4;
+    jiffies += 60;
+    transfer_status = SMU_Return_CmdRejectedPrereq;
+    unsigned int before_retries = transfers;
+    assert(read_pm_table(table, &len) == SMU_Return_CmdRejectedPrereq);
+    assert(transfers == before_retries + 5 && pm_retry_sleep_ms == 625);
+    transfer_status = SMU_Return_OK;
 
     /* Invalidation forgets the mappings, sizes and failure history. */
     g_smu.pm_fail_count = 3;
@@ -264,7 +330,7 @@ int main(void) {
     assert(!g_smu.pm_fail_count && !g_smu.pm_retry_after && g_smu.codename == CODENAME_CASTLEPEAK);
     len = sizeof(table);
     transfers = 0;
-    assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && transfers == 1 && len == 0x518);
+    assert(read_pm_table(table, &len) == SMU_Return_OK && transfers == 1 && len == 0x518);
 
     g_smu.addr_mp1_mb_rsp = MAILBOX_BASE + 32;
     g_smu.addr_mp1_mb_cmd = MAILBOX_BASE + 4;
@@ -306,34 +372,48 @@ int main(void) {
     assert(smu_args_store(NULL, NULL, (char *)&args, sizeof(args)) == sizeof(args));
     assert(legacy_command_show(NULL, NULL, (char *)&legacy_status) == -ENODATA);
     current = &second_process;
-    assert(smu_args_show(NULL, NULL, (char *)&args) == -EAGAIN);
-    assert(smu_args_store(NULL, NULL, (char *)&args, sizeof(args)) == sizeof(args));
+    assert(smu_args_show(NULL, NULL, (char *)&args) == -ENODATA);
+    smu_req_args_t other_args = {.args = {30, 50}};
+    assert(smu_args_store(NULL, NULL, (char *)&other_args, sizeof(other_args)) == sizeof(other_args));
     assert(first_process.refs == 1 && second_process.refs == 1);
     current = &first_process;
-    assert(legacy_command_store(legacy_payload + 1, 4, MAILBOX_TYPE_MP1) == -EBUSY);
-    assert(smu_args_show(NULL, NULL, (char *)&args) == -EAGAIN);
-    assert(smu_args_store(NULL, NULL, (char *)&args, sizeof(args)) == sizeof(args));
     assert(legacy_command_store(legacy_payload, 2, MAILBOX_TYPE_MP1) == -EINVAL);
     assert(legacy_command_store(legacy_payload + 1, 4, MAILBOX_TYPE_MP1) == 4);
     assert(legacy_command_show(NULL, NULL, (char *)&legacy_status) == sizeof(legacy_status));
-    assert(legacy_status == SMU_Return_OK && g_driver.smu_args.args[0] == 4);
+    assert(legacy_status == SMU_Return_OK);
+    assert(smu_args_show(NULL, NULL, (char *)&args) == sizeof(args));
+    assert(args.args[0] == 4);
     assert(legacy_command_store(legacy_payload + 1, 4, MAILBOX_TYPE_MP1) == -ENODATA);
+
     assert(smn_store(NULL, NULL, (char *)&address, sizeof(address)) == sizeof(address));
+    u32 first_result;
+    assert(smn_show(NULL, NULL, (char *)&first_result) == sizeof(first_result));
     current = &second_process;
-    assert(legacy_command_show(NULL, NULL, (char *)&legacy_status) == -EAGAIN);
-    assert(smn_show(NULL, NULL, (char *)&legacy_status) == -EAGAIN);
-    assert(smn_store(NULL, NULL, (char *)&address, sizeof(address)) == sizeof(address));
+    assert(legacy_command_show(NULL, NULL, (char *)&legacy_status) == -ENODATA);
+    assert(smn_show(NULL, NULL, (char *)&legacy_status) == -ENODATA);
+    assert(legacy_command_store(legacy_payload + 1, 4, MAILBOX_TYPE_MP1) == 4);
+    assert(smu_args_show(NULL, NULL, (char *)&other_args) == sizeof(other_args));
+    assert(other_args.args[0] == 31);
+    assert(smn_store(NULL, NULL, (char *)write_pair, sizeof(write_pair)) == sizeof(write_pair));
     assert(smn_show(NULL, NULL, (char *)&legacy_status) == sizeof(legacy_status));
     current = &first_process;
-    assert(smn_show(NULL, NULL, (char *)&legacy_status) == -EAGAIN);
+    assert(smn_show(NULL, NULL, (char *)&legacy_status) == sizeof(legacy_status));
+    assert(legacy_status == first_result);
+
+    second_process.exited = true;
+    struct pid newcomer = {0};
+    current = &newcomer;
+    assert(smu_args_store(NULL, NULL, (char *)&args, sizeof(args)) == sizeof(args));
+    assert(newcomer.refs == 1 && second_process.refs == 0);
+    current = &first_process;
     lockdown = true;
     check_raw_access_denied();
     lockdown = false;
     rawio = false;
     check_raw_access_denied();
     rawio = true;
-    clear_legacy_owners();
-    assert(first_process.refs == 0 && second_process.refs == 0);
+    clear_legacy_clients();
+    assert(first_process.refs == 0 && second_process.refs == 0 && newcomer.refs == 0);
     assert(smn_show(NULL, NULL, (char *)&legacy_status) == -ENODATA);
     assert(legacy_command_show(NULL, NULL, (char *)&legacy_status) == -ENODATA);
     assert(smu_args_show(NULL, NULL, (char *)&args) == -ENODATA);
@@ -341,6 +421,24 @@ int main(void) {
     assert(pthread_create(&workers[1], NULL, send_transactions, (void *)400) == 0);
     for (int i = 0; i < 2; i++)
         assert(pthread_join(workers[i], NULL) == 0);
+
+    assert(pthread_barrier_init(&legacy_round, NULL, 2) == 0);
+    for (uintptr_t i = 0; i < 2; ++i)
+        assert(pthread_create(&workers[i], NULL, send_legacy_transactions, (void *)i) == 0);
+    for (int i = 0; i < 2; ++i)
+        assert(pthread_join(workers[i], NULL) == 0);
+    assert(pthread_barrier_destroy(&legacy_round) == 0);
+
+    struct file old_file = { FMODE_WRITE, (void *)1 };
+    struct ryzen_smu_transaction tx = {.kind = RYZEN_SMU_MP1, .selector = 1, .args = {23}};
+    transaction_ready = false;
+    assert(transaction_ioctl(&old_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -ENODEV);
+    transaction_generation++;
+    transaction_ready = true;
+    struct file new_file = { FMODE_WRITE, (void *)transaction_generation };
+    assert(transaction_ioctl(&old_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -ENODEV);
+    assert(transaction_ioctl(&new_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+    assert(tx.status == SMU_Return_OK && tx.args[0] == 24);
 
     assert(set_timeout_attempts("0", &param) == 0 && smu_timeout_attempts == SMU_RETRIES_MIN);
     assert(set_timeout_attempts("99999", &param) == 0 && smu_timeout_attempts == SMU_RETRIES_MAX);

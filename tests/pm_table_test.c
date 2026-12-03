@@ -19,9 +19,13 @@ struct bin_attribute { int unused; };
 #define SMU_Return_Failed 0xFF
 typedef unsigned int u32;
 #define DEFINE_MUTEX(name) int name
+#define PM_REFRESH_MIN_MS 50
+#define msecs_to_jiffies(ms) (ms)
 static unsigned long jiffies = 10;
 #define mutex_lock(p) ((void)(p))
 #define mutex_unlock(p) ((void)(p))
+#define smu_lock_hardware() ((void)0)
+#define smu_unlock_hardware() ((void)0)
 
 static unsigned char pm_table[PM_TABLE_MAX_SIZE];
 static struct {
@@ -85,10 +89,13 @@ int main(void) {
     assert(pm_table_read(&first, NULL, NULL, tail, 4096, sizeof tail) == 4096);
     assert(prefix[0] == tail[0]);
 
-    /* A complete single-read pass leaves no pending reader. */
+    /* A new reader gets a fresh sample once the sampling interval expires. */
     assert(pm_table_read(&next, NULL, NULL, tail, 4096, sizeof tail) == 4096);
     g_driver.pm_table_read_size = sizeof prefix;
     assert(pm_table_read(&first, NULL, NULL, prefix, 0, sizeof prefix) == 4096);
+    assert(pm_table_read(&next, NULL, NULL, tmp, 0, sizeof tmp) == 4096);
+    assert(prefix[0] == tmp[0]);
+    jiffies += PM_REFRESH_MIN_MS;
     assert(pm_table_read(&next, NULL, NULL, tmp, 0, sizeof tmp) == 4096);
     assert(prefix[0] != tmp[0]);
 

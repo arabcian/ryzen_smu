@@ -4,6 +4,7 @@ import errno
 import importlib.util
 import os
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import dump_pm_table
+from pm_table import pm_session
 from processor import firmware_version, read_codename
 from transaction import transact
 
@@ -48,13 +50,39 @@ class ToolsTests(unittest.TestCase):
                 ):
                     self.assertTrue(diagnostic.test_get_version())
 
+    def test_pm_session_pins_metadata_and_table_across_rebind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            node = Path(tmp, "device")
+
+            def bind(version, sample, size_width):
+                node.mkdir()
+                (node / "pm_table_size").write_bytes(len(sample).to_bytes(size_width, "little"))
+                (node / "pm_table_version").write_bytes(struct.pack("<I", version))
+                (node / "pm_table").write_bytes(sample)
+
+            bind(1, b"old", 4)
+            with pm_session(node) as (root, sample):
+                node.rename(Path(tmp, "old-device"))
+                bind(2, b"new", 8)
+                self.assertEqual((root / "pm_table_version").read_bytes(), struct.pack("<I", 1))
+                self.assertEqual(sample(), b"old")
+            with pm_session(node) as (_, sample):
+                self.assertEqual(sample(), b"new")
+
+    def test_failed_dump_preserves_complete_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            dump_pm_table.dump(directory, lambda: b"complete", "idle", "Test", 1, 0)
+
+            def disconnected():
+                raise OSError(errno.ENODEV, "device removed")
+
+            with self.assertRaises(OSError):
+                dump_pm_table.dump(directory, disconnected, "idle", "Test", 1, 0)
+            self.assertEqual([path.read_bytes() for path in directory.iterdir()], [b"complete"])
+
     def test_dump_stops_only_its_worker_on_interruption(self):
         with (
-            patch.object(
-                dump_pm_table,
-                "dumperPreInit",
-                return_value=("Strix Point", 1, "gzip", "/usr/bin/gzip"),
-            ),
             patch.object(dump_pm_table, "sleep"),
             patch.object(
                 dump_pm_table, "dump", side_effect=[None] * 15 + [KeyboardInterrupt]
@@ -64,7 +92,7 @@ class ToolsTests(unittest.TestCase):
             worker = launch.return_value.__enter__.return_value
             worker.poll.return_value = None
             with self.assertRaises(KeyboardInterrupt):
-                dump_pm_table.main()
+                dump_pm_table.collect(None, None, "Strix Point", 1, "gzip", "/usr/bin/gzip")
             self.assertEqual(
                 launch.call_args.args[0], ["/usr/bin/gzip", "-9", "-c", "-f"]
             )

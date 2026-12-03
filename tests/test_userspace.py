@@ -57,7 +57,7 @@ class UserspaceTests(unittest.TestCase):
                 program, "-std=c11", "-pthread", "-I", ROOT / "lib", path / "libsmu.c",
                 ROOT / "tests/libsmu_test.c", "-Wl,--wrap=read", "-Wl,--wrap=ioctl",
             )
-            subprocess.run([program, test], check=True)
+            subprocess.run([program, test], cwd=path, check=True)
 
     def test_driver_versions(self):
         release = re.search(r'MODULE_VERSION\("([^"]+)"\)', (ROOT / "drv.c").read_text())[1]
@@ -92,14 +92,14 @@ class UserspaceTests(unittest.TestCase):
     def test_libsmu_restarts_full_table_after_stale_chunk(self):
         self.lib_case("pm-restart", "0.2.1\n")
 
-    def test_python_reader_reopens_after_stale_chunk(self):
+    def test_python_reader_rewinds_after_stale_chunk(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         try:
             from pm_table import read_pm_snapshot
         finally:
             sys.path.pop(0)
 
-        with patch("builtins.open") as open_file, patch("pm_table.os.read") as read:
+        with tempfile.TemporaryFile() as table, patch("pm_table.os.read") as read:
             read.side_effect = (
                 b"A" * 4096,
                 BlockingIOError(errno.EAGAIN, "stale PM snapshot"),
@@ -107,8 +107,7 @@ class UserspaceTests(unittest.TestCase):
                 b"B" * 4096,
                 b"",
             )
-            self.assertEqual(read_pm_snapshot("pm_table"), b"B" * 8192)
-            self.assertEqual(open_file.call_count, 2)
+            self.assertEqual(read_pm_snapshot(table, 8192), b"B" * 8192)
 
     def test_chunked_reads_keep_their_snapshot(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -128,7 +127,10 @@ class UserspaceTests(unittest.TestCase):
             smu[smu.index("static struct {"):smu.index("// Both mutexes")],
             smu[smu.index("#define SMU_C2PMSG_START"):smu.index("int smu_smn_rw_address(")],
         ]
+        parts.append(drv[drv.index("struct legacy_client {"):drv.index("static ssize_t legacy_command_show")])
         for source, signature in (
+            (smu, "void smu_lock_hardware("),
+            (smu, "void smu_unlock_hardware("),
             (smu, "enum smu_return_val smu_read_address("),
             (smu, "static enum smu_return_val smu_write_address_raw("),
             (smu, "enum smu_return_val smu_write_address("),
@@ -139,8 +141,6 @@ class UserspaceTests(unittest.TestCase):
             (smu, "enum smu_return_val smu_read_pm_table("),
             (drv, "static int raw_access_check("),
             (drv, "static long transaction_ioctl("),
-            (drv, "static void replace_legacy_owner("),
-            (drv, "static void clear_legacy_owners("),
             (drv, "static ssize_t legacy_command_show("),
             (drv, "static ssize_t legacy_command_store("),
             (drv, "static ssize_t smu_args_show("),

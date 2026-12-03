@@ -98,6 +98,17 @@ static struct {
 static DEFINE_MUTEX(amd_pci_mutex);
 static DEFINE_MUTEX(amd_smu_mutex);
 
+/* Serialize raw requests with compound hardware operations such as PM transfers. */
+static DEFINE_MUTEX(smu_hardware_mutex);
+
+void smu_lock_hardware(void) {
+  mutex_lock(&smu_hardware_mutex);
+}
+
+void smu_unlock_hardware(void) {
+  mutex_unlock(&smu_hardware_mutex);
+}
+
 #define SMU_C2PMSG_START 0x03B10000
 #define SMU_C2PMSG_END   0x03B11000
 
@@ -105,9 +116,7 @@ static DEFINE_MUTEX(amd_smu_mutex);
 // transport failure, never a firmware response.
 #define SMU_PCI_ALL_ONES 0xFFFFFFFFu
 
-// Minimum time between PM table refreshes requested from the firmware and the
-// bounds of the retry backoff after consecutive failed transfers.
-#define PM_REFRESH_MIN_MS 50
+// Bounds of the retry backoff after consecutive failed transfers.
 #define PM_RETRY_BASE_MS 250
 #define PM_RETRY_MAX_MS 30000
 
@@ -184,6 +193,7 @@ void smu_args_init(smu_req_args_t *args, u32 value) {
 enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
                                      smu_req_args_t *args,
                                      enum smu_mailbox mailbox) {
+  u32 attempts = READ_ONCE(smu_timeout_attempts);
   u32 retries, tmp, i, rsp_addr, args_addr, cmd_addr, idle_rsp;
   smu_req_args_t output;
 
@@ -228,7 +238,7 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
   // post-decrement in the loop condition wrapped the counter on exhaustion and
   // turned a silent mailbox into an unbounded busy spin under the mutex.
   tmp = 0;
-  for (retries = READ_ONCE(smu_timeout_attempts); retries; retries--) {
+  for (retries = attempts; retries; retries--) {
     if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
       mutex_unlock(&amd_smu_mutex);
       pr_warn_ratelimited("Failed to perform initial probe on %s SMU RSP!\n",
@@ -280,7 +290,7 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
 
   // Step 5: Wait until the Response register is non-zero.
   tmp = 0;
-  for (retries = READ_ONCE(smu_timeout_attempts); retries; retries--) {
+  for (retries = attempts; retries; retries--) {
     if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
       mutex_unlock(&amd_smu_mutex);
       pr_warn_ratelimited("Failed to perform probe on %s SMU RSP!\n",
@@ -313,9 +323,9 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
     // has frozen. Either way the command has timed out so indicate as such.
     if (!tmp) {
       pr_warn_ratelimited(
-          "SMU Service Request Failed: Timeout on %s command (0x%x) after %d "
+          "SMU Service Request Failed: Timeout on %s command (0x%x) after %u "
           "attempts.\n",
-          smu_mailbox_name(mailbox), op, smu_timeout_attempts);
+          smu_mailbox_name(mailbox), op, attempts);
 
       return SMU_Return_CommandTimeout;
     }
@@ -1458,6 +1468,8 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
                                       size_t *len) {
   u32 ret, version, size;
 
+  lockdep_assert_held(&smu_hardware_mutex);
+
   // The DRAM base does not change after boot meaning it only needs to be
   //  fetched once.
   // From testing, it also seems they are always mapped to the same address as
@@ -1543,7 +1555,7 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
   // Check if we should tell the SMU to refresh the table via jiffies. The
   //  interval bounds the refresh rate however many readers there are.
   if (!g_smu.pm_transfer_ok ||
-      time_after(jiffies,
+      time_after_eq(jiffies,
                  g_smu.pm_jiffies + msecs_to_jiffies(PM_REFRESH_MIN_MS))) {
     ret = smu_transfer_table_to_dram(dev);
     // Zen 4/5 SMUs (e.g. Granite Ridge on module reload, Shimada Peak after boot)
@@ -1555,7 +1567,11 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
       int tries = 0;
 
       do {
+        /* The rejected attempt has no snapshot to copy. Keep PM readers
+         * serialized, but let other hardware requests run while we wait. */
+        smu_unlock_hardware();
         msleep(backoff_ms[tries]);
+        smu_lock_hardware();
         ret = smu_transfer_table_to_dram(dev);
         tries++;
       } while (ret == SMU_Return_CmdRejectedPrereq && tries < 4);
