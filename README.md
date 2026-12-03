@@ -291,10 +291,9 @@ These files initiate RSMU, MP1, or HSMP requests. Each accepts either an 8-bit o
 32-bit command ID that is platform-dependent.
 
 The same thread must write all six words to `smu_args` before each command.
-If another thread has since staged arguments, the command write returns
-`EBUSY`. A command without fresh arguments returns `ENODATA`. The submitting
-thread can read the command status as a 32-bit little-endian value. Reading
-another thread's status returns `EAGAIN`.
+Each thread has its own arguments and command status. A command without fresh
+arguments returns `ENODATA`. The submitting thread can read its command status
+as a 32-bit little-endian value.
 
 The SMU returns the following possible values which indicate the result of a command execution:
 
@@ -332,16 +331,14 @@ When read from, it lists either:
 Note: All values sent to and read from this file must be in 6x 32-bit words encoded in little-endian
 order, arguments numbered from 1 to 6.
 
-Only the thread that last wrote `smu_args` can read these values. If another
-thread takes ownership, reads return `EAGAIN`. Use the ioctl for concurrent
-transactions from different threads in one process.
+Each thread reads its own staged arguments or the result of its last command.
+The ioctl interface performs all stages in one call.
 
 #### `/sys/kernel/ryzen_smu_drv/smn`
 
 Allows reading and writing 32-bit values from the SMN address space. Write the
-request and read the result in the same thread. If another thread submits a
-request in between, the read returns `EAGAIN`. A read before any request
-returns `ENODATA`.
+request and read the result in the same thread. A read before that thread has
+submitted a request returns `ENODATA`.
 
 The amount of bytes written indicates the operation performed:
 

@@ -21,10 +21,11 @@ typedef unsigned int u32;
 #define DEFINE_MUTEX(name) int name
 #define PM_REFRESH_MIN_MS 50
 #define msecs_to_jiffies(ms) (ms)
-static DEFINE_MUTEX(pm_table_mutex);
 static unsigned long jiffies = 10;
 #define mutex_lock(p) ((void)(p))
 #define mutex_unlock(p) ((void)(p))
+#define smu_lock_hardware() ((void)0)
+#define smu_unlock_hardware() ((void)0)
 
 static unsigned char pm_table[PM_TABLE_MAX_SIZE];
 static struct {

@@ -237,6 +237,9 @@ enum smu_return_val smu_get_pm_table_version(struct pci_dev* dev, u32* version);
  *
  * Returns an smu_return_val indicating the status of the operation.
  */
+void smu_lock_hardware(void);
+void smu_unlock_hardware(void);
+/* Caller holds the hardware lock and excludes other PM readers and invalidation. */
 enum smu_return_val smu_read_pm_table(struct pci_dev* dev, unsigned char* dst, size_t* len);
 
 int smu_smn_rw_address(struct pci_dev *dev, u32 address, u32 *value, int write);

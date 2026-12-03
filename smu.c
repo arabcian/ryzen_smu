@@ -98,6 +98,17 @@ static struct {
 static DEFINE_MUTEX(amd_pci_mutex);
 static DEFINE_MUTEX(amd_smu_mutex);
 
+/* Serialize raw requests with compound hardware operations such as PM transfers. */
+static DEFINE_MUTEX(smu_hardware_mutex);
+
+void smu_lock_hardware(void) {
+  mutex_lock(&smu_hardware_mutex);
+}
+
+void smu_unlock_hardware(void) {
+  mutex_unlock(&smu_hardware_mutex);
+}
+
 #define SMU_C2PMSG_START 0x03B10000
 #define SMU_C2PMSG_END   0x03B11000
 
@@ -1457,6 +1468,8 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
                                       size_t *len) {
   u32 ret, version, size;
 
+  lockdep_assert_held(&smu_hardware_mutex);
+
   // The DRAM base does not change after boot meaning it only needs to be
   //  fetched once.
   // From testing, it also seems they are always mapped to the same address as
@@ -1554,7 +1567,11 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
       int tries = 0;
 
       do {
+        /* The rejected attempt has no snapshot to copy. Keep PM readers
+         * serialized, but let other hardware requests run while we wait. */
+        smu_unlock_hardware();
         msleep(backoff_ms[tries]);
+        smu_lock_hardware();
         ret = smu_transfer_table_to_dram(dev);
         tries++;
       } while (ret == SMU_Return_CmdRejectedPrereq && tries < 4);

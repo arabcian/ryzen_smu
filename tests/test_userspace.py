@@ -127,7 +127,10 @@ class UserspaceTests(unittest.TestCase):
             smu[smu.index("static struct {"):smu.index("// Both mutexes")],
             smu[smu.index("#define SMU_C2PMSG_START"):smu.index("int smu_smn_rw_address(")],
         ]
+        parts.append(drv[drv.index("struct legacy_client {"):drv.index("static ssize_t legacy_command_show")])
         for source, signature in (
+            (smu, "void smu_lock_hardware("),
+            (smu, "void smu_unlock_hardware("),
             (smu, "enum smu_return_val smu_read_address("),
             (smu, "static enum smu_return_val smu_write_address_raw("),
             (smu, "enum smu_return_val smu_write_address("),
@@ -138,8 +141,6 @@ class UserspaceTests(unittest.TestCase):
             (smu, "enum smu_return_val smu_read_pm_table("),
             (drv, "static int raw_access_check("),
             (drv, "static long transaction_ioctl("),
-            (drv, "static void replace_legacy_owner("),
-            (drv, "static void clear_legacy_owners("),
             (drv, "static ssize_t legacy_command_show("),
             (drv, "static ssize_t legacy_command_store("),
             (drv, "static ssize_t smu_args_show("),

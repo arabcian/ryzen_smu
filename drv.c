@@ -21,6 +21,7 @@
 #include <linux/compat.h>
 #include <linux/miscdevice.h>
 #include <linux/pid.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/security.h>
 #include <linux/uaccess.h>
@@ -84,13 +85,6 @@ static struct ryzen_smu_data {
     struct kobject*         drv_kobj;
 
     char                    smu_version[64];
-    struct pid*             smu_owner;
-    bool                    smu_args_pending;
-    smu_req_args_t          smu_args;
-    u32                     smu_rsp;
-
-    struct pid*             smn_owner;
-    s64                     smn_result;
 
     u8*                     pm_table;
     u32                     pm_table_version;
@@ -102,8 +96,6 @@ static struct ryzen_smu_data {
     .drv_kobj             = NULL,
 
     .smu_version          = { 0 },
-    .smu_args             = { .args = { 0, 0, 0, 0, 0, 0 } },
-    .smu_rsp              = SMU_Return_OK,
 
     .pm_table             = NULL,
     .pm_table_version     = 0,
@@ -124,8 +116,6 @@ static int raw_access_check(void) {
 #endif
 }
 
-/* Raw hardware operations share this lock with complete PM transfers. */
-static DEFINE_MUTEX(pm_table_mutex);
 /* Serialize transactions with device removal. */
 static DEFINE_MUTEX(transaction_mutex);
 static unsigned long transaction_generation;
@@ -157,12 +147,12 @@ static long transaction_ioctl(struct file *file, unsigned int command, unsigned 
         return ret;
     if (copy_from_user(&tx, user, sizeof(tx)))
         return -EFAULT;
+    smu_lock_hardware();
     mutex_lock(&transaction_mutex);
     if (!transaction_ready || (unsigned long)file->private_data != transaction_generation) {
         ret = -ENODEV;
         goto out;
     }
-    mutex_lock(&pm_table_mutex);
     switch (tx.kind) {
     case RYZEN_SMU_RSMU:
     case RYZEN_SMU_MP1:
@@ -182,9 +172,9 @@ static long transaction_ioctl(struct file *file, unsigned int command, unsigned 
         ret = -EINVAL;
         break;
     }
-    mutex_unlock(&pm_table_mutex);
 out:
     mutex_unlock(&transaction_mutex);
+    smu_unlock_hardware();
     if (!ret && copy_to_user(user, &tx, sizeof(tx)))
         ret = -EFAULT;
     return ret;
@@ -233,6 +223,7 @@ static ssize_t codename_show(struct kobject *kobj, struct kobj_attribute *attr, 
 }
 
 /* Serialises readers of the shared table buffer. */
+static DEFINE_MUTEX(pm_table_mutex);
 static bool pm_snapshot_valid;
 static unsigned long pm_last_refresh;    /* jiffies of the last refresh */
 static unsigned long pm_generation = 1;
@@ -314,7 +305,9 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
 
         if (!pm_snapshot_valid || pm_table_stale ||
             time_after_eq(jiffies, pm_last_refresh + msecs_to_jiffies(PM_REFRESH_MIN_MS))) {
+            smu_lock_hardware();
             err = pm_table_refresh();
+            smu_unlock_hardware();
             if (err) {
                 mutex_unlock(&pm_table_mutex);
                 return err;
@@ -357,41 +350,88 @@ static ssize_t pm_table_size_show(struct kobject *kobj, struct kobj_attribute *a
 
 static DEFINE_MUTEX(legacy_command_mutex);
 
-/* Hold a reference to the thread identity so PID reuse can't transfer ownership. */
-static void replace_legacy_owner(struct pid **owner, struct pid *pid) {
-    struct pid *previous = *owner;
+struct legacy_client {
+    struct legacy_client *next;
+    struct pid *pid;
+    smu_req_args_t smu_args;
+    u32 smu_rsp;
+    bool smu_args_valid;
+    bool smu_args_pending;
+    s64 smn_result;
+    bool smn_result_valid;
+};
 
-    *owner = get_pid(pid);
-    put_pid(previous);
+static struct legacy_client *legacy_clients;
+
+/* Called with legacy_command_mutex held, or after the sysfs callbacks drain. */
+static void free_legacy_client(struct legacy_client **link) {
+    struct legacy_client *client = *link;
+
+    *link = client->next;
+    put_pid(client->pid);
+    kfree(client);
 }
 
-/* Sysfs callbacks have drained, so nobody can acquire a new owner. */
-static void clear_legacy_owners(void) {
-    replace_legacy_owner(&g_driver.smu_owner, NULL);
-    replace_legacy_owner(&g_driver.smn_owner, NULL);
+static struct legacy_client *find_legacy_client(bool create) {
+    struct pid *pid = task_pid(current);
+    struct legacy_client **link;
+    struct legacy_client *client;
+    bool alive;
+
+    for (client = legacy_clients; client; client = client->next)
+        if (client->pid == pid)
+            return client;
+
+    if (!create)
+        return NULL;
+
+    /* Drop exited clients when a new thread first uses the legacy interface.
+     * A referenced struct pid keeps identity distinct across PID reuse. */
+    link = &legacy_clients;
+    while (*link) {
+        rcu_read_lock();
+        alive = pid_task((*link)->pid, PIDTYPE_PID) != NULL;
+        rcu_read_unlock();
+        if (alive)
+            link = &(*link)->next;
+        else
+            free_legacy_client(link);
+    }
+
+    client = kzalloc(sizeof(*client), GFP_KERNEL);
+    if (!client)
+        return NULL;
+    client->pid = get_pid(pid);
+    client->next = legacy_clients;
+    legacy_clients = client;
+    return client;
+}
+
+static void clear_legacy_clients(void) {
+    while (legacy_clients)
+        free_legacy_client(&legacy_clients);
 }
 
 static ssize_t legacy_command_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
+    struct legacy_client *client;
     ssize_t ret = raw_access_check();
 
     if (ret)
         return ret;
     mutex_lock(&legacy_command_mutex);
-    if (!g_driver.smu_owner)
-        ret = -ENODATA;
-    else if (g_driver.smu_owner != task_pid(current))
-        ret = -EAGAIN;
-    else if (g_driver.smu_args_pending)
+    client = find_legacy_client(false);
+    if (!client || !client->smu_args_valid || client->smu_args_pending)
         ret = -ENODATA;
     else {
-        memcpy(buff, &g_driver.smu_rsp, sizeof(g_driver.smu_rsp));
-        ret = sizeof(g_driver.smu_rsp);
+        memcpy(buff, &client->smu_rsp, sizeof(client->smu_rsp));
+        ret = sizeof(client->smu_rsp);
     }
     mutex_unlock(&legacy_command_mutex);
     return ret;
 }
 
 static ssize_t legacy_command_store(const char *buff, size_t count, enum smu_mailbox mailbox) {
+    struct legacy_client *client;
     u32 op;
     ssize_t ret = raw_access_check();
 
@@ -404,21 +444,18 @@ static ssize_t legacy_command_store(const char *buff, size_t count, enum smu_mai
     else
         return -EINVAL;
 
+    smu_lock_hardware();
     mutex_lock(&legacy_command_mutex);
-    if (!g_driver.smu_owner)
-        ret = -ENODATA;
-    else if (g_driver.smu_owner != task_pid(current))
-        ret = -EBUSY;
-    else if (!g_driver.smu_args_pending)
+    client = find_legacy_client(false);
+    if (!client || !client->smu_args_pending)
         ret = -ENODATA;
     else {
-        g_driver.smu_args_pending = false;
-        mutex_lock(&pm_table_mutex);
-        g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, mailbox);
-        mutex_unlock(&pm_table_mutex);
+        client->smu_args_pending = false;
+        client->smu_rsp = smu_send_command(g_driver.device, op, &client->smu_args, mailbox);
         ret = count;
     }
     mutex_unlock(&legacy_command_mutex);
+    smu_unlock_hardware();
     return ret;
 }
 
@@ -435,54 +472,58 @@ static ssize_t hsmp_smu_cmd_store(struct kobject *kobj, struct kobj_attribute *a
 }
 
 static ssize_t smu_args_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
+    struct legacy_client *client;
     ssize_t ret = raw_access_check();
 
     if (ret)
         return ret;
     mutex_lock(&legacy_command_mutex);
-    if (!g_driver.smu_owner)
+    client = find_legacy_client(false);
+    if (!client || !client->smu_args_valid)
         ret = -ENODATA;
-    else if (g_driver.smu_owner != task_pid(current))
-        ret = -EAGAIN;
     else {
-        memcpy(buff, g_driver.smu_args.args, sizeof(g_driver.smu_args.args));
-        ret = sizeof(g_driver.smu_args.args);
+        memcpy(buff, client->smu_args.args, sizeof(client->smu_args.args));
+        ret = sizeof(client->smu_args.args);
     }
     mutex_unlock(&legacy_command_mutex);
     return ret;
 }
 
 static ssize_t smu_args_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
+    struct legacy_client *client;
     int ret = raw_access_check();
 
     if (ret)
         return ret;
-    if (count != sizeof(g_driver.smu_args.args))
+    if (count != sizeof(client->smu_args.args))
         return -EINVAL;
 
     mutex_lock(&legacy_command_mutex);
-    replace_legacy_owner(&g_driver.smu_owner, task_pid(current));
-    g_driver.smu_args_pending = true;
-    memcpy(g_driver.smu_args.args, buff, count);
+    client = find_legacy_client(true);
+    if (client) {
+        client->smu_args_valid = true;
+        client->smu_args_pending = true;
+        memcpy(client->smu_args.args, buff, count);
+    }
     mutex_unlock(&legacy_command_mutex);
-    return count;
+    return client ? (ssize_t)count : -ENOMEM;
 }
 
 static ssize_t smn_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
+    struct legacy_client *client;
     u32 value;
     ssize_t ret = raw_access_check();
 
     if (ret)
         return ret;
     mutex_lock(&legacy_command_mutex);
-    if (!g_driver.smn_owner)
+    client = find_legacy_client(false);
+    if (!client || !client->smn_result_valid)
         ret = -ENODATA;
-    else if (g_driver.smn_owner != task_pid(current))
-        ret = -EAGAIN;
-    else if (g_driver.smn_result < 0)
-        ret = g_driver.smn_result;
+    else if (client->smn_result < 0)
+        ret = client->smn_result;
     else {
-        value = g_driver.smn_result;
+        value = client->smn_result;
         memcpy(buff, &value, sizeof(value));
         ret = sizeof(value);
     }
@@ -492,8 +533,10 @@ static ssize_t smn_show(struct kobject *kobj, struct kobj_attribute *attr, char 
 
 static ssize_t smn_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff,
                          size_t count) {
+    struct legacy_client *client;
     u32 address, value;
     enum smu_return_val status;
+    bool write;
     int ret = raw_access_check();
 
     if (ret)
@@ -501,20 +544,28 @@ static ssize_t smn_store(struct kobject *kobj, struct kobj_attribute *attr, cons
     if (count != sizeof(address) && count != sizeof(address) + sizeof(value))
         return -EINVAL;
     memcpy(&address, buff, sizeof(address));
+    write = count != sizeof(address);
+    smu_lock_hardware();
     mutex_lock(&legacy_command_mutex);
-    mutex_lock(&pm_table_mutex);
-    if (count == sizeof(address)) {
+    client = find_legacy_client(true);
+    if (!client) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    if (!write) {
         status = smu_read_address(g_driver.device, address, &value);
     } else {
         memcpy(&value, buff + sizeof(address), sizeof(value));
         status = smu_write_address(g_driver.device, address, value);
         value = status;
     }
-    mutex_unlock(&pm_table_mutex);
-    replace_legacy_owner(&g_driver.smn_owner, task_pid(current));
-    g_driver.smn_result = status == SMU_Return_OK ? (s64)value : -EIO;
+    client->smn_result = status == SMU_Return_OK ? (s64)value : -EIO;
+    client->smn_result_valid = true;
+    ret = status == SMU_Return_OK ? (ssize_t)count : -EIO;
+out:
     mutex_unlock(&legacy_command_mutex);
-    return status == SMU_Return_OK ? (ssize_t)count : -EIO;
+    smu_unlock_hardware();
+    return ret;
 }
 
 __RO_ATTR (drv_version);
@@ -668,7 +719,9 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
 
         // Perform an initial fill of the data (queries DRAM base + single transfer).
         pr_debug("Probing the PM table for state changes");
+        smu_lock_hardware();
         ret = smu_read_pm_table(dev, g_driver.pm_table, &g_driver.pm_table_read_size);
+        smu_unlock_hardware();
         if (ret == SMU_Return_OK) {
             pr_debug("Probe succeeded: read %zu bytes", g_driver.pm_table_read_size);
 
@@ -747,7 +800,7 @@ _CONTINUE_SETUP:
     kobject_put(g_driver.drv_kobj);
     g_driver.drv_kobj = NULL;
 FAIL:
-    clear_legacy_owners();
+    clear_legacy_clients();
     if (g_driver.pm_table) {
         kfree(g_driver.pm_table);
         g_driver.pm_table = NULL;
@@ -767,7 +820,7 @@ static void ryzen_smu_remove(struct pci_dev *dev) {
 
     // Drain the sysfs callbacks before releasing the driver's resources.
     sysfs_remove_group(g_driver.drv_kobj, &drv_attr_group);
-    clear_legacy_owners();
+    clear_legacy_clients();
     if (g_driver.pm_table_file) {
         sysfs_remove_bin_file(g_driver.drv_kobj, &dev_battr_pm_table);
         g_driver.pm_table_file = false;
