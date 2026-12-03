@@ -2,8 +2,10 @@
 
 import os
 import sys
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from time import sleep
@@ -32,13 +34,28 @@ def pm_table_supported():
 def dump(directory, read_sample, prefix, codename, version, idx):
     filename = f"{prefix}_{codename.replace(' ', '_').lower()}_{version:08x}_{idx}.bin"
     sample = read_sample()
+    if not sample:
+        raise OSError("the driver returned an empty PM table")
     target = directory / filename
     print(f"Writing file: {target} ...")
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
+    # Stage next to the destination even when the capture name is a symlink.
+    destination = Path(os.path.realpath(target))
+    try:
+        previous = destination.stat()
+    except FileNotFoundError:
+        previous = None
+    if previous is not None and not stat.S_ISREG(previous.st_mode):
+        destination.write_bytes(sample)
+        return
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temp:
         try:
             temp.write(sample)
             temp.close()
-            os.replace(temp.name, target)
+            if previous is not None:
+                if os.geteuid() == 0:
+                    os.chown(temp.name, previous.st_uid, previous.st_gid)
+                os.chmod(temp.name, previous.st_mode & 0o777)
+            os.replace(temp.name, destination)
         finally:
             Path(temp.name).unlink(missing_ok=True)
 
@@ -97,7 +114,11 @@ def main():
         base = Path("pm_dumps")
         base.mkdir(exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="session-", dir=base))
-        collect(directory, read_sample, codename, version, tester, tester_path)
+        try:
+            collect(directory, read_sample, codename, version, tester, tester_path)
+        except OSError as error:
+            print(f"Failed to save PM dumps in {directory}: {error}", file=sys.stderr)
+            raise SystemExit(5) from error
 
 
 def collect(directory, read_sample, codename, version, tester, testerPath):

@@ -249,8 +249,8 @@ def parse_pm_table(root, read_pm_table):
 
         fclkMHz    = read_float(pm, 0xC0)
         fclkAvgMHz = read_float(pm, 0xC4)
-        uclkMHz    = read_float(pm, 0x128)
-        mclkMHz    = read_float(pm, 0x138)
+        uclkMHz    = read_float(pm, 0xC8)
+        mclkMHz    = read_float(pm, 0xCC)
 
         if uclkMHz == mclkMHz:
             coupledMode = "ON"
