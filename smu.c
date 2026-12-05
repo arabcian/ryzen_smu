@@ -698,7 +698,9 @@ void smu_cleanup(void) {
   g_smu.pm_transfer_ok = false;
 }
 
-enum smu_processor_codename smu_get_codename(void) { return g_smu.codename; }
+enum smu_processor_codename smu_get_codename(void) {
+  return g_smu.codename;
+}
 
 u32 smu_get_version(struct pci_dev *dev, enum smu_mailbox mb) {
   smu_req_args_t args;

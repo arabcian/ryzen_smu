@@ -21,6 +21,7 @@
 #include <linux/compat.h>
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
+#include <linux/capability.h>
 
 #include "smu.h"
 #include "ryzen_smu_ioctl.h"
@@ -31,7 +32,7 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.3.1");
+MODULE_VERSION("0.3.2");
 MODULE_LICENSE("GPL");
 
 #define MSEC_TO_NSEC(x)                    (x * 1000000)
@@ -126,18 +127,134 @@ static int transaction_open(struct inode *inode, struct file *file) {
     return ret;
 }
 
+/* Allowlist of verified, strictly read-only SMU getter opcodes per codename
+ * permitted on an O_RDONLY /dev/ryzen_smu descriptor without CAP_SYS_ADMIN.
+ * SMN reads/writes, HSMP, unknown codenames, and every mutating opcode are denied. */
+static bool smu_is_readonly_transaction(enum smu_processor_codename codename,
+                                        const struct ryzen_smu_transaction *tx) {
+    u32 op = tx->selector;
+
+    if (codename <= CODENAME_UNDEFINED || codename >= CODENAME_COUNT)
+        return false;
+
+    if (tx->kind == RYZEN_SMU_RSMU) {
+        if (op == 0x01 || op == 0x02) /* TestMessage, GetSmuVersion */
+            return true;
+        switch (codename) {
+        case CODENAME_GRANITERIDGE:
+            if (op == 0x84) /* GetCurveShaperMargin (Zen 5 desktop only) */
+                return true;
+            fallthrough;
+        case CODENAME_RAPHAEL:
+        case CODENAME_STORMPEAK:
+            return op == 0xD5 || op == 0xD7 || op == 0x6D || op == 0x6E ||
+                   op == 0x6F || op == 0x35 || op == 0xDD || op == 0x5C ||
+                   op == 0xD9 || op == 0xDA || op == 0xDB || op == 0xDC;
+        case CODENAME_SHIMADAPEAK:
+            return op == 0xA3 || op == 0x6D || op == 0x6F || op == 0xA6 ||
+                   op == 0x5C;
+        case CODENAME_VERMEER:
+        case CODENAME_CHAGALL:
+            return op == 0x7C || op == 0x6C || op == 0x6E || op == 0x6F;
+        case CODENAME_MATISSE:
+        case CODENAME_CASTLEPEAK:
+            return op == 0x6C || op == 0x6E || op == 0x6F;
+        case CODENAME_SUMMITRIDGE:
+        case CODENAME_THREADRIPPER:
+            return op == 0x5F;
+        case CODENAME_PINNACLERIDGE:
+            return op == 0x6F;
+        case CODENAME_COLFAX:
+            return op == 0x70;
+        case CODENAME_RAVENRIDGE:
+        case CODENAME_RAVENRIDGE2:
+        case CODENAME_DALI:
+            return op == 0x62 || op == 0x4C;
+        case CODENAME_PICASSO:
+            return op == 0x62 || op == 0x87 || op == 0x86 ||
+                   (op >= 0x7F && op <= 0x84);
+        case CODENAME_RENOIR:
+        case CODENAME_LUCIENNE:
+        case CODENAME_VANGOGH:
+            return op == 0x0F || op == 0x42 || op == 0x82 ||
+                   (op >= 0x11 && op <= 0x16);
+        case CODENAME_CEZANNE:
+            return op == 0xC3 || op == 0xC6 || op == 0x0F || op == 0x42 ||
+                   op == 0x82 || (op >= 0x11 && op <= 0x16);
+        case CODENAME_PHOENIX:
+        case CODENAME_HAWKPOINT:
+            return op == 0xE1 || op == 0x20 || op == 0x0F || op == 0x42 ||
+                   op == 0x82 || op == 0xDB || op == 0xC4 || op == 0x0B ||
+                   (op >= 0x11 && op <= 0x16);
+        case CODENAME_REMBRANDT:
+            return op == 0x2F || op == 0x30 || op == 0x0F || op == 0x42 ||
+                   op == 0x82 || op == 0xDB || op == 0xC4 || op == 0x0B ||
+                   (op >= 0x11 && op <= 0x16);
+        case CODENAME_STRIXPOINT:
+        case CODENAME_STRIXHALO:
+            return op == 0x20 || op == 0x0F || op == 0x42 || op == 0x82 ||
+                   op == 0xDB || op == 0xC4 || op == 0x0B ||
+                   (op >= 0x11 && op <= 0x16);
+        default:
+            return false;
+        }
+    }
+
+    if (tx->kind == RYZEN_SMU_MP1) {
+        if (codename == CODENAME_SHIMADAPEAK)
+            return false;
+        if (op == 0x01 || op == 0x02) /* TestMessage, GetSmuVersion */
+            return true;
+        switch (codename) {
+        case CODENAME_GRANITERIDGE:
+        case CODENAME_RAPHAEL:
+        case CODENAME_STORMPEAK:
+        case CODENAME_VERMEER:
+        case CODENAME_CHAGALL:
+        case CODENAME_MATISSE:
+        case CODENAME_CASTLEPEAK:
+            return op == 0x23; /* GetSustainedPowerAndThmLimit */
+        case CODENAME_RAVENRIDGE:
+        case CODENAME_RAVENRIDGE2:
+        case CODENAME_DALI:
+        case CODENAME_PICASSO:
+            return op == 0x43;
+        case CODENAME_RENOIR:
+        case CODENAME_LUCIENNE:
+        case CODENAME_CEZANNE:
+            return op == 0x5B;
+        case CODENAME_VANGOGH:
+            return op == 0x54;
+        case CODENAME_PHOENIX:
+        case CODENAME_HAWKPOINT:
+        case CODENAME_REMBRANDT:
+        case CODENAME_STRIXPOINT:
+        case CODENAME_STRIXHALO:
+            return op == 0x5F;
+        default:
+            return false;
+        }
+    }
+
+    return false;
+}
+
 static long transaction_ioctl(struct file *file, unsigned int command, unsigned long arg) {
     struct ryzen_smu_transaction tx;
     smu_req_args_t args;
     void __user *user = (void __user *)arg;
+    bool privileged;
     int ret = 0;
 
     if (command != RYZEN_SMU_TRANSACTION)
         return -ENOTTY;
-    if (!(file->f_mode & FMODE_WRITE))
+    privileged = (file->f_mode & FMODE_WRITE) && capable(CAP_SYS_ADMIN);
+    if (!privileged && !(file->f_mode & FMODE_READ))
         return -EBADF;
     if (copy_from_user(&tx, user, sizeof(tx)))
         return -EFAULT;
+    if (!privileged && !smu_is_readonly_transaction(smu_get_codename(), &tx))
+        return -EPERM;
     mutex_lock(&transaction_mutex);
     if (!transaction_ready || (unsigned long)file->private_data != transaction_generation) {
         ret = -ENODEV;
@@ -188,7 +305,7 @@ static struct miscdevice transaction_device = {
     .minor = MISC_DYNAMIC_MINOR,
     .name = "ryzen_smu",
     .fops = &transaction_fops,
-    .mode = 0600,
+    .mode = 0644,
 };
 
 static ssize_t attr_store_null(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {

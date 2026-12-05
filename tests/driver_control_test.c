@@ -24,7 +24,14 @@ struct kernel_param { void *arg; };
 
 #define __iomem
 #define __user
+#define FMODE_READ 1
 #define FMODE_WRITE 2
+#define CAP_SYS_ADMIN 21
+#ifndef fallthrough
+#define fallthrough do {} while (0)
+#endif
+static bool is_admin = true;
+static bool capable(int cap) { (void)cap; return is_admin; }
 #define pr_debug(...)
 #define pr_info(...)
 #define pr_warn(...)
@@ -154,4 +161,65 @@ int main(void) {
     assert(set_timeout_attempts("99999", &param) == 0 && smu_timeout_attempts == SMU_RETRIES_MAX);
     assert(set_timeout_attempts("bad", &param) == -EINVAL);
     assert(smu_timeout_attempts == SMU_RETRIES_MAX);
+
+    /* Unprivileged O_RDONLY ioctl allows only verified per-codename getters. */
+    {
+        struct file ro_file = { FMODE_READ, (void *)1 };
+        struct file rw_file = { FMODE_READ | FMODE_WRITE, (void *)1 };
+        struct ryzen_smu_transaction tx;
+
+        g_smu.addr_rsmu_mb_rsp = 32;
+        g_smu.addr_rsmu_mb_cmd = 4;
+        g_smu.addr_rsmu_mb_args = 8;
+        is_admin = false;
+
+        g_smu.codename = CODENAME_GRANITERIDGE;
+        /* Allowed getters on Granite Ridge */
+        for (size_t i = 0; i < 6; i++) {
+            static const u32 ops[] = { 0x01, 0xD5, 0xD7, 0x84, 0x6D, 0x6E };
+            tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = ops[i] };
+            assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+            assert(tx.status == SMU_Return_OK);
+        }
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x23 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+
+        /* Mutating opcodes, SMN, and HSMP must be rejected with -EPERM */
+        for (size_t i = 0; i < 4; i++) {
+            static const u32 writes[] = { 0x06, 0x07, 0x56, 0xA6 };
+            tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = writes[i] };
+            assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+            /* Even with FMODE_WRITE, missing CAP_SYS_ADMIN must deny writes */
+            assert(transaction_ioctl(&rw_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        }
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x03B10570 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_WRITE, .selector = 0x03B10570 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_HSMP, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        /* Cross-generation isolation: 0x84 denied on Raphael; 0xA6 allowed on Shimada Peak */
+        g_smu.codename = CODENAME_RAPHAEL;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x84 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        g_smu.codename = CODENAME_SHIMADAPEAK;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0xA6 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        /* Mailbox isolation on Phoenix: RSMU 0x14 (GetFusedApuSlow) allowed, MP1 0x14 (SetStapm) denied */
+        g_smu.codename = CODENAME_PHOENIX;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x14 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x14 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        /* Unknown codename denied */
+        g_smu.codename = CODENAME_UNDEFINED;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+    }
 }
