@@ -29,6 +29,12 @@ overrides:
       - kernel-devel
 
 contents:
+  - dst: "/usr/src/ryzen_smu-${RYZEN_SMU_VERSION}"
+    type: dir
+    expand: true
+    file_info:
+      mode: 0755
+
   - src: build/dkms/*
     dst: "/usr/src/ryzen_smu-${RYZEN_SMU_VERSION}/"
     expand: true
