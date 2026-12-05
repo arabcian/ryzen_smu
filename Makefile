@@ -43,18 +43,21 @@ clean:
 	@$(KMAKE) clean
 	rm -rf *.o
 
+define stage_dkms_sources
+mkdir -p "$(1)"; \
+cp -f "$(CURDIR)/Makefile" "$(CURDIR)/LICENSE" "$(CURDIR)"/*.c "$(CURDIR)"/*.h "$(1)/"; \
+sed -e "s/@CFLGS@/${MCFLAGS}/" -e "s/@VERSION@/$(VERSION)/" "$(CURDIR)/dkms.conf" > "$(1)/dkms.conf"; \
+printf '%s\n' "$(VERSION)" > "$(1)/VERSION"
+endef
+
 dkms-stage:
-	mkdir -p "$(DKMS_STAGE_DIR)"
-	cp -f "$(CURDIR)/Makefile" "$(CURDIR)/LICENSE" "$(CURDIR)"/*.c "$(CURDIR)"/*.h "$(DKMS_STAGE_DIR)/"
-	sed -e "s/@CFLGS@/${MCFLAGS}/" -e "s/@VERSION@/$(VERSION)/" \
-		"$(CURDIR)/dkms.conf" > "$(DKMS_STAGE_DIR)/dkms.conf"
-	printf '%s\n' "$(VERSION)" > "$(DKMS_STAGE_DIR)/VERSION"
+	set -e; $(call stage_dkms_sources,$(DKMS_STAGE_DIR))
 
 dkms-install:
 	@set -e; \
 	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)")"; \
 	if [ -z "$$status" ]; then \
-		$(MAKE) --no-print-directory dkms-stage DKMS_STAGE_DIR="$(DKMS_ROOT_PATH)" VERSION="$(VERSION)"; \
+		$(call stage_dkms_sources,$(DKMS_ROOT_PATH)); \
 		dkms add -m "$(MOD)" -v "$(VERSION)"; \
 	fi; \
 	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)")"; \

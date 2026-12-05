@@ -166,9 +166,15 @@ esac
 """)
             fake.chmod(0o700)
             env = dict(os.environ, PATH=f"{path}:/usr/bin:/bin", FIXTURE=temp)
-            command = ["make", "dkms-install", "TARGET=test", f"DKMS_ROOT_PATH={path}/source"]
+            command = ["make", "dkms-install", "TARGET=test", "VERSION=0.2.2", f"DKMS_ROOT_PATH={path}/source"]
+            preview = subprocess.run(["make", "-n", *command[1:]], cwd=ROOT, env=env, capture_output=True, check=False)
+            self.assertFalse((path / "calls").exists(), "dry run invoked DKMS")
+            self.assertFalse((path / "source").exists(), "dry run staged sources")
+            self.assertEqual(preview.returncode, 0)
+            self.assertIn(b"dkms install", preview.stdout)
             first = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, check=False)
             self.assertNotEqual(first.returncode, 0)
+            self.assertEqual((path / "source/VERSION").read_text().strip(), "0.2.2")
             for _ in range(2):
                 subprocess.run(command, cwd=ROOT, env=env, capture_output=True, check=True)
             calls = (path / "calls").read_text().splitlines()
