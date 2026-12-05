@@ -4,7 +4,7 @@ set -eu
 VER="@VERSION@"
 
 # Unregister this version on Debian upgrades, as dh_dkms does; the new postinst builds its own.
-# Skip removal on other deb/rpm upgrade paths; only remove on full uninstall.
+# Skip removal on the other Debian upgrade paths; RPM upgrades are handled below.
 case "${1:-}" in
     upgrade)
         if command -v dkms >/dev/null 2>&1; then
@@ -18,7 +18,17 @@ case "${1:-}" in
 esac
 case "${1:-}" in
     ""|*[!0-9]*|0) ;;
-    *) exit 0 ;;
+    *)
+        # RPM runs this after the new %post; unregister this version only if another one now
+        # holds the running kernel, so a reinstall or a failed new build keeps it.
+        KERNEL="$(uname -r)"
+        if command -v dkms >/dev/null 2>&1 &&
+           dkms status -m ryzen_smu -k "${KERNEL}" 2>/dev/null | grep -Eq ': installed([[:space:]]|$)' &&
+           ! dkms status -m ryzen_smu -v "${VER}" -k "${KERNEL}" 2>/dev/null | grep -Eq ': installed([[:space:]]|$)'; then
+            dkms remove -m ryzen_smu -v "${VER}" --all >/dev/null 2>&1 || true
+        fi
+        exit 0
+        ;;
 esac
 
 if command -v modprobe >/dev/null 2>&1; then
