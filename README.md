@@ -1,464 +1,186 @@
-# Ryzen SMU (`brauliobo/ryzen_smu`)
+# ryzen_smu (`brauliobo/ryzen_smu`)
 
-> **Maintained hard fork for [`zensmu`](https://github.com/brauliobo/zensmu)** (forked from [`amkillam/ryzen_smu`](https://github.com/amkillam/ryzen_smu), originally by Leonardo Gates [`leogx9r/ryzen_smu`](https://gitlab.com/leogx9r/ryzen_smu), GPL-2.0).
->
-> **v0.2.0 highlights:**
-> - Fixed mailbox retry counter wraparound, silent command rejection (`smu.c:213` false-OK), unchecked SMN writes, and `pm_table` `PAGE_SIZE` overflow (converted to a thread-safe `bin_attribute` up to `0x2D74` bytes)
-> - Automatic `LLVM=1` detection for Clang-built kernels (e.g. CachyOS)
-> - Added Shimada Peak (Threadripper 9000 / PRO 9000WX), Strix Halo, Fire Range (`0x621101..0x621202`), Strix Point `0x5D000B`, Krackan/Gorgon Point (`0x650005`, `0x650007`, `0x650008`), Cezanne `0x400001..0x400004`, Phoenix 2 / Hawk Point `0x78`/`0x7C`, `CODENAME_RAVENRIDGE2` `pm_table_version`, and low-value SMU version handling on Lucienne/Renoir
+[![CI](https://img.shields.io/github/actions/workflow/status/brauliobo/ryzen_smu/ci.yml?branch=main&label=CI)](https://github.com/brauliobo/ryzen_smu/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/brauliobo/ryzen_smu?label=release)](https://github.com/brauliobo/ryzen_smu/releases)
+[![Kernel](https://img.shields.io/badge/Linux-%3E%3D%204.19-blue.svg)](drv.c)
+[![License: GPL-2.0](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 
-<img src="pics/preview1.jpg" width="400" height="650"> <img src="pics/preview2.jpg" width="400" height="650">
+**Linux DKMS kernel driver exposing AMD Ryzen System Management Unit (SMU) mailboxes, SMN access, and Power Monitoring (PM) tables via `/dev/ryzen_smu` and `/sys/kernel/ryzen_smu_drv`.**
 
-<small>*N.B. Images above shows the potential capabilities of this driver, retrieved using the
-[monitor_cpu](userspace/monitor_cpu.c)* utility. Other processors will require tweaking on the
-user's part or additional tools.</small>
+Maintained hard fork built for [`zensmu`](https://github.com/brauliobo/zensmu) (forked from [`amkillam/ryzen_smu`](https://github.com/amkillam/ryzen_smu), originally by Leonardo Gates [`leogx9r/ryzen_smu`](https://gitlab.com/leogx9r/ryzen_smu)).
 
-**Ryzen SMU** is a Linux kernel driver that exposes access to the SMU (System Management Unit) for
-certain AMD Ryzen Processors. ***Use at your own risk, the author takes no responsibility over
-potential damages that may result from the misuse of this driver or programs dependent upon it.***
+> [!WARNING]
+> **Disclaimer:** Writing directly to SMU mailboxes or SMN registers can alter CPU voltage, frequency, power, and thermal limits and carries inherent risk of system instability, crashes, data loss, or hardware damage. If you want safe, verified tuning with read-after-write verification, rollback, and crash guards, use [`zensmu`](https://github.com/brauliobo/zensmu) instead of issuing raw SMU commands manually. Use at your own risk.
 
-The following processor code names are supported:
+---
 
-- [Colfax](https://en.wikichip.org/wiki/amd/cores/colfax)
-- [Renoir](https://en.wikichip.org/wiki/amd/cores/renoir)
-- [Picasso](https://en.wikichip.org/wiki/amd/cores/picasso)
-- [Matisse](https://en.wikichip.org/wiki/amd/cores/matisse)
-- [Castle Peak](https://en.wikichip.org/wiki/amd/cores/castle_peak)
-- [Raven Ridge](https://en.wikichip.org/wiki/amd/cores/raven_ridge)
-- [Raven Ridge 2](https://www.techpowerup.com/gpu-specs/amd-raven-2.g888)
-- [Summit Ridge](https://en.wikichip.org/wiki/amd/cores/summit_ridge)
-- [Pinnacle Ridge](https://en.wikichip.org/wiki/amd/cores/pinnacle_ridge)
-- [Raphael](https://en.wikichip.org/wiki/amd/cores/raphael)
-- [Rembrandt](https://en.wikichip.org/wiki/amd/cores/rembrandt)
-- [Vermeer](https://en.wikichip.org/wiki/amd/cores/vermeer)
-- [Vangogh](https://en.wikichip.org/wiki/amd/cores/vangogh)
-- [Cezanne](https://en.wikichip.org/wiki/amd/cores/cezanne)
-- [Milan](https://en.wikichip.org/wiki/amd/cores/milan)
-- [Dali](https://en.wikichip.org/wiki/amd/cores/dali)
-- [Chagall](https://en.wikichip.org/wiki/amd/cores/chagall)
-- [Naples](https://en.wikichip.org/wiki/amd/cores/naples)
-- [Lucienne](https://en.wikichip.org/wiki/amd/cores/lucienne)
-- [Phoenix](https://en.wikichip.org/wiki/amd/cores/phoenix)
-- [Strix Point](https://en.wikichip.org/wiki/amd/cores/strix_point)
-- [Granite Ridge](https://en.wikichip.org/wiki/amd/cores/granite_ridge)
-- [Hawk Point](https://en.wikichip.org/wiki/amd/cores/hawk_point)
-- [Storm Peak](https://en.wikichip.org/wiki/amd/cores/storm_peak)
+## Highlights (`v0.2.x` – `v0.3.x`)
 
-In addition, for the following models, the power metrics/monitoring (PM) table (seen in screenshot)
-can also be accessed:
+- **Atomic `/dev/ryzen_smu` transaction `ioctl` (`RYZEN_SMU_TRANSACTION`):** submits a single mailbox or SMN request and returns its response atomically to the caller (`CONFIG_COMPAT`-safe for 32/64-bit clients, generation-guarded across device removal), eliminating multi-file sysfs race conditions.
+- **Unprivileged read-only telemetry & getter allowlist:** `/dev/ryzen_smu` (`0644`) permits `O_RDONLY` `ioctl` calls **only** for a per-codename kernel allowlist of verified read-only SMU getters, while mutating opcodes, SMN reads/writes, HSMP, unknown codenames, and disabled mailboxes strictly require `FMODE_WRITE` + `CAP_SYS_ADMIN` (`-EPERM` otherwise).
+- **Large chunked PM tables (`> 4096 B`):** `pm_table` is a thread-safe `bin_attribute` supporting tables up to `0x2D74` bytes (11,636 B, 16-CCD Threadripper PRO) with coherent generation-tracked snapshots and `-EAGAIN` restart semantics.
+- **Critical mailbox & probe reliability fixes:** fixed retry-counter underflow wraparound, silent command rejection (`smu.c` false-OK bug), unchecked SMN write failures, multi-root-complex concurrent probing (`cmpxchg`), and Zen 4/5 transient `0xFD` PM-table transfer cooldown retries.
+- **Modern kernel & Clang/LLVM support:** Linux `4.19` through `6.19+` (`const bin_attribute` on 6.16+, `<asm/cpuid/api.h>` on 6.19+) with automatic `LLVM=1` detection for Clang-built kernels (e.g., CachyOS).
+- **Expanded Zen 5 & semi-custom APU coverage:** Granite Ridge, Fire Range, Shimada Peak (Threadripper 9000 / PRO 9000WX), Strix Point, Krackan / Gorgon Point, Strix Halo, Phoenix 2 / Hawk Point, and Cyan Skillfish (AMD BC-250).
+- **Official `.deb` / `.rpm` DKMS packages & offline CI test suite:** automated GCC + Clang ASan/UBSan unit tests exercising kernel callbacks, `pm_table` chunking, `O_RDONLY` access control, `libsmu`, and Python tools.
 
-- Granite Ridge ( Ryzen 9000 Desktop Series )
-- Strix Point ( Ryzen AI 300 )
-- Hawk Point ( Ryzen 8000 Mobile Series )
-- Phoenix ( Ryzen 8000 APU Series )
-- Storm Peak ( ThreadRipper 7000 Workstation Series )
-- Raphael ( Ryzen 7000 Desktop Series )
-- Chagall ( ThreadRipper 5000 Workstation Series )
-- Vermeer ( Ryzen 5000 Desktop Series )
-- Castle Peak ( ThreadRipper 3000 Workstation Series )
-- Matisse ( Ryzen 3000 Desktop Series )
-- Cezanne ( Ryzen 5000[GE] APU Series )
-- Renoir ( Ryzen 4000[UGHS] APU Series )
-- Picasso ( Ryzen 3000[UGHS] APU Series )
-- Raven Ridge ( Ryzen 2000[GEU] APU Series )
-- Raven Ridge 2
+---
 
-When loaded, the driver exposes several files under sysfs which can only be read with root
-permissions (for obvious reasons) at the root path `/sys/kernel/ryzen_smu_drv`:
+## Install
 
-- `drv_version`
-- `version`
-- `mp1_if_version`
-- `codename`
-- `smu_args`
-- `mp1_smu_cmd`
-- `hsmp_smu_cmd`
-- `smn`
-- `rsmu_cmd` (Not present on `Vangogh`)
+> [!NOTE]
+> **Using `zensmu`?** Every [`zensmu`](https://github.com/brauliobo/zensmu) package bundles this driver and installs/loads it automatically (or run `sudo zensmu driver install`). You only need to install `ryzen_smu` standalone if you are using it independently.
 
-For supported PM table models where RSMU is also supported, the following files are additionally
-exposed:
+### Prebuilt DKMS Packages (`.deb` / `.rpm`)
 
-- `pm_table_version`
-- `pm_table_size`
-- `pm_table`
+Download the latest `ryzen-smu-dkms` package and `ryzen-smu-dkms.SHA256SUMS.txt` from [GitHub Releases](https://github.com/brauliobo/ryzen_smu/releases). Both packages install DKMS sources to `/usr/src/ryzen_smu-<version>`, build/load the module via DKMS, configure `/etc/modules-load.d/ryzen_smu.conf` for boot auto-load, and cleanly unregister older DKMS versions on upgrade.
 
+```bash
+# Verify checksums after downloading from GitHub Releases
+sha256sum -c --ignore-missing ryzen-smu-dkms.SHA256SUMS.txt
 
+# Debian / Ubuntu / Proxmox
+sudo apt install linux-headers-$(uname -r) ./ryzen-smu-dkms_*_all.deb
 
-## Installation
+# Fedora / RHEL / Rocky / Alma
+sudo dnf install kernel-devel-$(uname -r) ./ryzen-smu-dkms-*.noarch.rpm
+```
 
-The kernel module may be installed either by DKMS or manually building and inserting the module.
+### Build & Install from Source (DKMS)
 
-Be sure kernel headers, dev utilities such as `gcc` and `make` are installed beforehand.
+Install your distro's kernel headers, `dkms`, and build toolchain (`build-essential` on Debian/Ubuntu, `kernel-devel gcc make dkms` on Fedora/RHEL, or `linux-headers base-devel dkms` on Arch/CachyOS — Proxmox uses `proxmox-default-headers`). Clang-built kernels automatically select `LLVM=1`.
 
-### Ubuntu / Debian
-
-```sh
-sudo apt install dkms git build-essential linux-headers-$(uname -r)
+```bash
 git clone https://github.com/brauliobo/ryzen_smu.git
 cd ryzen_smu
-
 sudo make dkms-install
+sudo modprobe ryzen_smu
 ```
 
-Proxmox users can download linux headers with the package `proxmox-default-headers` instead of `linux-headers-$(uname -r)`
+To auto-load on every boot with `systemd`, create `/etc/modules-load.d/ryzen_smu.conf` (see [`modules-load.d(5)`](https://www.freedesktop.org/software/systemd/man/latest/modules-load.d.html)):
 
-### Arch Linux
-
-Available on the [AUR](https://aur.archlinux.org/packages/ryzen_smu-dkms-git/).
-
-Install it using your AUR helper of choice, example:
-
-```sh
-yay -S ryzen_smu-dkms-git
+```bash
+echo "ryzen_smu" | sudo tee /etc/modules-load.d/ryzen_smu.conf
 ```
 
-### Stand-alone Installation
+To remove a DKMS installation:
 
-The module may be built and inserted into the running kernel manually as follows:
+```bash
+sudo modprobe -r ryzen_smu
+sudo make dkms-uninstall
+```
 
-```sh
-git clone https://github.com/brauliobo/ryzen_smu.git
-cd ryzen_smu
+### Standalone / Ephemeral Load (No DKMS)
 
+```bash
 make
 sudo insmod ryzen_smu.ko
 ```
 
-## Auto-Loading On System Startup
+> [!IMPORTANT]
+> **Secure Boot & Kernel Lockdown:** Out-of-tree DKMS modules cannot load unsigned when UEFI Secure Boot or `/sys/kernel/security/lockdown` (`integrity`/`confidentiality`) is enabled. Enroll your DKMS Machine Owner Key (`sudo mokutil --import /var/lib/dkms/mok.pub` and reboot) or disable Secure Boot in UEFI firmware.
 
-Assuming you are using `systemd`, the kernel module may be loaded automatically upon system startup
-using [`modules-load.d`](https://www.freedesktop.org/software/systemd/man/modules-load.d.html) by
-adding the module name to `/etc/modules-load.d/<name>.conf`
+---
 
-Example:
+## Verify Installation
 
-```sh
-# /etc/modules-load.d/ryzen_smu.conf
-# Load ryzen_smu driver upon startup
-ryzen_smu
+Check kernel logs (`dmesg`) after loading the module:
+
+```bash
+sudo dmesg | grep ryzen_smu
+# ryzen_smu: loading version: 0.3.5
+# ryzen_smu: CPUID: family 0x1A, model 0x44, stepping 0x0, package 0x0
+# ryzen_smu: Family Codename: GraniteRidge
+# ryzen_smu: SMU v98.79.0
 ```
 
-## Confirming Module Works
+Inspect the exposed sysfs attributes and character device:
 
-Upon loading the module, you should see output in your `dmesg` window listing the SMU version:
-
-```sh
-# dmesg
-
-...
-[1091.154018] ryzen_smu: CPUID: family 0x17, model 0x71, stepping 0x0, package 0x2
-[1091.154385] ryzen_smu: SMU v46.54.0
-...
+```bash
+ls -la /dev/ryzen_smu /sys/kernel/ryzen_smu_drv
+cat /sys/kernel/ryzen_smu_drv/drv_version     # e.g. 0.3.5
+cat /sys/kernel/ryzen_smu_drv/version         # e.g. 98.79.0
+cat /sys/kernel/ryzen_smu_drv/codename        # e.g. 23
+cat /sys/kernel/ryzen_smu_drv/mp1_if_version  # 0..4 (v9..v13), or 5 when MP1 is disabled
 ```
 
-After which you can verify the existence of the sysfs files and attempt to read them:
+Run the bundled smoke test (requires root for SMN verification):
 
-```
-# ls -lah /sys/kernel/ryzen_smu_drv
-total 0
-drwxr-xr-x  2 root root    0 May  7 03:01 ./
-drwxr-xr-x 14 root root    0 May  7 03:01 ../
--r--------  1 root root 4.0K May  7 03:12 codename
--r--------  1 root root 4.0K May  7 03:12 drv_version
--rw-------  1 root root 4.0K May  7 03:10 hsmp_smu_cmd
--r--------  1 root root 4.0K May  7 03:10 mp1_if_version
--rw-------  1 root root 4.0K May  7 03:10 mp1_smu_cmd
--r--------  1 root root 4.0K May  7 03:12 pm_table
--r--------  1 root root 4.0K May  7 03:12 pm_table_size
--r--------  1 root root 4.0K May  7 03:12 pm_table_version
--rw-------  1 root root 4.0K May  7 03:10 rsmu_cmd
--rw-------  1 root root 4.0K May  7 03:10 smn
--rw-------  1 root root 4.0K May  7 03:10 smu_args
--r--------  1 root root 4.0K May  7 03:01 version
-
-# cat /sys/kernel/ryzen_smu_drv/version          
-SMU v46.54.0
-
-# cat /sys/kernel/ryzen_smu_drv/mp1_if_version
-2
-
-# cat /sys/kernel/ryzen_smu_drv/codename
-4
-
-# cat /sys/kernel/ryzen_smu_drv/drv_version
-0.1.7
-
+```bash
+sudo python3 scripts/test.py
 ```
 
-Following which, you can run the [test.py script](scripts/test.py) to verify that SMU and SMN
-functionality is working:
-
-```
-# python3 scripts/test.py
-Retrieved SMU Version: v46.54.0
-Processor Code Name: Matisse
-PM Table: [Supported/Unsupported]
-SMN Offset[0x50200]: 0x00001539
-
-Everything seems to be working properly!
-
-```
-
-## Explaining Sysfs Files
-
-#### `/sys/kernel/ryzen_smu_drv/drv_version`
-
-Lists the string-representation of the driver (and thus interface) version. For userspace
-applications, they should make sure this version is within the expected range.
-
-#### `/sys/kernel/ryzen_smu_drv/version`
-
-Lists the current SMU firmware version in relation to the currently installed
-[AGESA](https://en.wikipedia.org/wiki/AGESA). Read from the MP1 mailbox; on
-processors whose MP1 mailbox address is not known (`mp1_if_version` reads 5, see
-below) it is read from the RSMU mailbox instead.
-
-The following are several lists of SMU to AGESA versions:
-
-<img src="pics/smu_versions.jpg" width="1000" height="825">
-
-Note: This file returns a string encoded version represented by the "SMU Version" above.
-
-#### `/sys/kernel/ryzen_smu_drv/mp1_if_version`
-
-Lists the interface version for the MP1 mailbox. The value 5 means no MP1
-mailbox is known for the processor (currently Shimada Peak): MP1 commands are
-refused and tools must not index a command table with it.
-
-This can range from v9 to v13 and is indicated by the following table:
-
-| Value | Interface Version |
-|:-----:|:-----------------:|
-| 0     | v9                |
-| 1     | v10               |
-| 2     | v11               |
-| 3     | v12               |
-| 4     | v13               |
-| 5     | Undefined         |
-
-Note: This file returns a string representation of the "Value" field above.
-
-#### `/sys/kernel/ryzen_smu_drv/codename`
-
-Returns a numeric index containing the running processor's codename based on the following
-enumeration:
-
-| Hex | Decimal | Code Name      |
-|:---:|:-------:|:--------------:|
-| 00h | 0       | Unknown        |
-| 01h | 1       | Colfax         |
-| 02h | 2       | Renoir         |
-| 03h | 3       | Picasso        |
-| 04h | 4       | Matisse        |
-| 05h | 5       | Threadripper   |
-| 06h | 6       | Castle Peak    |
-| 07h | 7       | Raven Ridge    |
-| 08h | 8       | Raven Ridge 2  |
-| 09h | 9       | Summit Ridge   |
-| 0Ah | 10      | Pinnacle Ridge |
-| 0Bh | 11      | Rembrandt      |
-| 0Ch | 12      | Vermeer        |
-| 0Dh | 13      | Vangogh        |
-| 0Eh | 14      | Cezanne        |
-| 0Fh | 15      | Milan          |
-| 10h | 16      | Dali           |
-| 11h | 17      | Luciene        |
-| 12h | 18      | Naples         |
-| 13h | 19      | Chagall        |
-| 14h | 20      | Raphael        |
-| 15h | 21      | Phoenix        |
-| 16h | 22      | Strix Point    |
-| 17h | 23      | Granite Ridge  |
-| 18h | 24      | Hawk Point     |
-| 19h | 25      | Storm Peak     |
-
-Note: This file returns 2 characters of the 'Decimal' encoded index.
-
-#### `/sys/kernel/ryzen_smu_drv/rsmu_cmd` or `/sys/kernel/ryzen_smu_drv/mp1_smu_cmd` or `/sys/kernel/ryzen_smu_drv/hsmp_smu_cmd`
-
-This file allows the user to initiate an RSMU or MP1 SMU request. It accepts either an 8-bit or
-32-bit command ID that is platform-dependent.
-
-When this file is read, it produces the result on the status of the operation, as a 32 bit
-little-endian encoded value.
-
-The SMU returns the following possible values which indicate the result of a command execution:
-
-| Hex | Decimal | Explanation                   |
-|:---:|:-------:|:-----------------------------:|
-| 00h | 0       | WAITING                       |
-| 01h | 1       | OK                            |
-| FFh | 255     | FAILED                        |
-| FEh | 254     | UNKNOWN COMMAND               |
-| FDh | 253     | REJECTED - PREREQUISITE UNMET |
-| FCh | 252     | REJECTED - BUSY               |
-
-In addition to this, several custom error codes are also implemented by the driver:
-
-| Hex | Decimal | Explanation                   |
-|:---:|:-------:|:-----------------------------:|
-| FBh | 251     | COMMAND TIMEOUT               |
-| FAh | 250     | INVALID ARGUMENT              |
-| F9h | 249     | UNSUPPORTED PLATFORM          |
-| F8h | 248     | INSUFFICIENT BUFFER SIZE      |
-| F7h | 247     | MEMORY MAP ERROR              |
-| F6h | 246     | PCI PROGRAMMING ERROR         |
-
-
-#### `/sys/kernel/ryzen_smu_drv/smu_args`
-
-When written to, this file accepts 6x 32-bit words (a total of 192 bits) that specify the arguments
-used when executing an SMU command.
-
-When read from, it lists either:
-
-- The last values that were written to it before an SMU request was initiated
-- The responses from the SMU after a request was completed
-
-Note: All values sent to and read from this file must be in 6x 32-bit words encoded in little-endian
-order, arguments numbered from 1 to 6.
-
-#### `/sys/kernel/ryzen_smu_drv/smn`
-
-Allows reading and writing 32 bit values from the SMN address space. To perform an operation, write
-a value then read the file for the result.
-
-The amount of bytes written indicates the operation performed:
-
-| Bits Written | Operation | Action Taken                                                                 |
-|:------------:|:---------:| ---------------------------------------------------------------------------- |
-| 32           | Read      | Reads 32 bit address and returns the result                                  |
-| 64           | Write     | Writes the second 32-bit value to the address specified by the first 32 bits |
-
-Note: All values sent to and read from the device must are in little-endian binary format.
-
-#### `/sys/kernel/ryzen_smu_drv/pm_table_size`
-
-On supported platforms, this lists the maximum size of the `/sys/kernel/ryzen_smu_drv/pm_table`
-file, in bytes.
-
-Note: File is a 64 bit word encoded in little-endian binary order.
-
-#### `/sys/kernel/ryzen_smu_drv/pm_table_version`
-
-On supported platforms, listed in the table below, this indicates the version of the metrics table.
-
-Each version corresponds to a specific table size and layout that differs across processors.
-
-Note: File is a 32 bit word encoded in little-endian binary order.
-
-#### `/sys/kernel/ryzen_smu_drv/pm_table`
-
-On supported platforms, this file contains the PM table for the processor, as updated by the SMU.
-
-Note: The file is a binary attribute served in page-sized chunks. Start at offset 0 and read until
-`pm_table_size` bytes have been received (`libsmu` does this); the read at offset 0 refreshes the
-table from the SMU and the following chunks of the same pass return that snapshot. While another
-pass is still between its first and last chunk, a new pass shares that snapshot instead of
-refreshing underneath it. An incomplete pass holds the snapshot for at most one second. If a
-refresh replaces its snapshot, the next chunk returns `EAGAIN`. Discard the partial result and
-restart from offset 0.
-
-Note: This file is encoded directly by the SMU and contains an array of 32-bit floating point values
-whose structure is determined by the version of the table.
-
-## Module Parameters
-
-The driver supports the following module parameter(s):
-
-#### `smu_timeout_attempts`
-
-When executing an SMU command, either by reading `pm_table` or manually, via `smu_args` and
-`smu_cmd`, the driver will retry this many times before considering the command to have timed out.
-
-For example, on slower or busy systems, the SMU may be tied up resulting in commands taking longer
-to execute than normal. Allowed range is from `500` to `32768`, defaulting to `8192`.
-
-## Userspace Library
-
-On drivers providing `/dev/ryzen_smu`, one `RYZEN_SMU_TRANSACTION` ioctl
-submits a mailbox command or SMN operation and returns its response to the
-same caller. The node is root-only by default. The fixed layout in
-[`ryzen_smu_ioctl.h`](ryzen_smu_ioctl.h) is shared by 32- and 64-bit clients.
-Set `kind`, `selector`, and the input `args`; check both the ioctl result and
-`status == 0x01` before using the output. An ioctl error can occur after
-submission. Repeating the operation through sysfs could submit it twice.
-The existing multi-file sysfs API remains available for older clients.
-
-Included in this project is a userspace library, located at [/lib](lib) to allow easy interaction
-with the driver. More details of the methods provided may be found in [libsmu.h](lib/libsmu.h).
-
-Example usage of the library is detailed below:
-
-```cpp
-#include <stdlib.h>
-#include <unistd.h>
-
-#include <libsmu.h>
-
-#define TEST_SMN_ADDR 0x50200
-
-int main(int argc, char** argv) {
-    smu_obj_t obj;
-    unsigned int result;
-
-    // Userspace library requires root permissions to access driver.
-    if (getuid() != 0 && geteuid() != 0) {
-        fprintf(stderr, "Program must be run as root.\n");
-        exit(-1);
-    }
-
-    // Initialize the library for use with the program.
-    if (smu_init(&obj) != SMU_Return_OK) {
-        fprintf(stderr, "Error initializing userspace library.\n");
-        exit(-2);
-    }
-
-    printf("Processor Codename: %s\n", smu_codename_to_str(&obj));
-    printf("SMU FW: %s\n", smu_get_fw_version(&obj));
-
-    if (smu_read_smn_addr(&obj, TEST_SMN_ADDR, &result) != SMU_Return_OK) {
-        fprintf(stderr, "Error reading SMN address: 0x%08x\n", TEST_SMN_ADDR);
-        exit(-3);
-    }
-    printf("SMN [0x%08x]: 0x%08x\n", TEST_SMN_ADDR, result);
-
-    // Cleanup after library use has ended.
-    smu_free(&obj);
-
-    return 0;
-}
+---
+
+## Supported Processors
+
+Unrecognized CPUID family/model pairs are rejected cleanly at probe time (`-ENODEV`) rather than guessing mailbox addresses. See [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) for the complete table of codename IDs (`0`–`28`), CPUID mappings, Root Complex PCI IDs, RSMU/MP1/HSMP mailbox SMN addresses, and all supported PM table versions/sizes.
+
+| Generation | Codenames (Driver ID) | Mailboxes | PM Table Support |
+| :--- | :--- | :--- | :--- |
+| **Zen 5 Desktop / Chiplet** | Granite Ridge / Fire Range (`23`) | RSMU, MP1 (v11), HSMP | 1-CCD (`0x724` B) & 2-CCD (`0x994` B) |
+| **Zen 5 HEDT** | Shimada Peak (`27`) | RSMU only (MP1 disabled) | 2–16 CCD (`0xB1C`–`0x2D74` B) |
+| **Zen 5 Mobile / Halo APUs** | Strix Point / Krackan / Gorgon (`22`), Strix Halo (`26`) | RSMU, MP1 (v13) | `0xD54` B (Strix/Krackan), `0xE50` B (Halo) |
+| **Zen 4 Desktop / HEDT** | Raphael (`20`), Storm Peak (`25`) | RSMU, MP1 (v11), HSMP | `0x618`–`0x948` B (Raphael), `0x974`–`0x1E48` B (Storm Peak) |
+| **Zen 4 Mobile / Desktop APUs** | Phoenix (`21`), Hawk Point (`24`) | RSMU, MP1 (v13) | `0xAF0`–`0xB1C` B |
+| **Zen 3+ Mobile APUs** | Rembrandt (`11`) | RSMU, MP1 (v13) | `0xAA4`–`0xAB0` B |
+| **Zen 3 Desktop / HEDT / Server** | Vermeer (`12`), Chagall (`19`), Milan (`15`) | RSMU, MP1 (v11), HSMP | `0x594`–`0x1BB0` B |
+| **Zen 3 Mobile / Desktop APUs** | Cezanne (`14`) | RSMU, MP1 (v12) | `0x910`–`0x94C` B |
+| **Zen 2 Desktop / HEDT** | Matisse (`4`), Castle Peak (`6`) | RSMU, MP1 (v11), HSMP | `0x514`–`0x18AC` B |
+| **Zen 2 Mobile / Handheld APUs** | Renoir (`2`), Lucienne (`17`), Van Gogh (`13`) | RSMU + MP1 (v12); Van Gogh: MP1 (v13) only | `0x794`–`0x8C8` B (Renoir/Lucienne); none on Van Gogh |
+| **Zen 2 Semi-Custom APU** | Cyan Skillfish / AMD BC-250 (`28`) | RSMU Queue 3 only (MP1 disabled for `amdgpu`) | None (telemetry via `amdgpu` `gpu_metrics`) |
+| **Zen / Zen+ Desktop / HEDT / Server** | Summit Ridge (`9`), ThreadRipper (`5`), Naples (`18`), Pinnacle Ridge (`10`), Colfax (`1`) | RSMU, MP1 (v9) | None |
+| **Zen / Zen+ Mobile / Desktop APUs** | Raven Ridge (`7`), Raven Ridge 2 (`8`), Picasso (`3`), Dali (`16`) | RSMU, MP1 (v10) | Dual fixed `0x608 + 0xA4` (`0x6AC` B, except Dali) |
+
+---
+
+## Interfaces & Security Model
+
+The driver exposes two userspace interfaces (fully documented in [`docs/ABI_AND_SECURITY.md`](docs/ABI_AND_SECURITY.md)):
+
+1. **`/dev/ryzen_smu` (`0644`, recommended):** single atomic `RYZEN_SMU_TRANSACTION` `ioctl` defined in [`ryzen_smu_ioctl.h`](ryzen_smu_ioctl.h).
+   - Opening `O_RDONLY` permits **only** the kernel's per-codename allowlist of verified read-only SMU getters (`TestMessage`, `GetSmuVersion`, CO/Shaper/PBO/factory getters, Cyan Skillfish Queue 3 read-only getters).
+   - All mutating opcodes, SMN reads/writes, HSMP, unknown codenames, and disabled mailboxes require `O_RDWR` **and** `CAP_SYS_ADMIN` (otherwise rejected with `-EPERM`).
+2. **`/sys/kernel/ryzen_smu_drv/` (`0444` metadata & `pm_table`, `0644` command files):**
+   - World-readable metadata (`drv_version`, `version`, `codename`, `mp1_if_version`, `pm_table_version`, `pm_table_size`, `pm_table`) so monitoring tools run unprivileged.
+   - Legacy root-writable mailbox/SMN attributes (`smu_args`, `rsmu_cmd`, `mp1_smu_cmd`, `hsmp_smu_cmd`, `smn`) retained for backwards compatibility. New clients should prefer `/dev/ryzen_smu`.
+
+**Module parameter:** `smu_timeout_attempts` (default `8192`, clamped to `500..32768`) controls the maximum poll iterations per mailbox wait and can be adjusted at load time (`modprobe ryzen_smu smu_timeout_attempts=16384`) or runtime via `/sys/module/ryzen_smu/parameters/smu_timeout_attempts`.
+
+---
+
+## Userspace Library, Tools & Development
+
+- **C Library (`lib/libsmu.h`, `lib/libsmu.c`):** supports driver ABIs `0.1.7`, `0.2.x`, and `0.3.x`, prefers `/dev/ryzen_smu` `ioctl` with legacy sysfs fallback, and handles chunked `pm_table` reads + `-EAGAIN` retries automatically. See [`docs/ABI_AND_SECURITY.md`](docs/ABI_AND_SECURITY.md#userspace-c-library-libsmu).
+- **C Monitor (`userspace/monitor_cpu`):** build with `make -C userspace` and run with `sudo ./userspace/monitor_cpu`.
+- **Python Utilities (`scripts/`):**
+  - `sudo python3 scripts/test.py` — verify SMU firmware version, codename, PM table presence, and SMN read.
+  - `sudo python3 scripts/monitor_cpu.py` — live PM-table monitor for legacy Matisse/Renoir layouts.
+  - `sudo python3 scripts/dump_pm_table.py` — capture 15 idle + 15 load PM table snapshots under `./pm_dumps/` for reverse engineering.
+  - `python3 scripts/read_dump.py` — print a `dump.bin` file as `offset -> float32` entries.
+- **Offline Test Suite (no hardware or root required):**
+
+```bash
+# Run all C and Python regression tests
+python3 -m unittest discover -s tests -v
+
+# Run with Clang ASan + UBSan (matches GitHub Actions CI)
+CC="clang -fsanitize=address,undefined -fno-omit-frame-pointer" \
+  python3 -m unittest discover -s tests -v
 ```
 
-N.B. This header file must be compatible with the version of the driver installed.
+---
 
+## Documentation
 
-## Example Usage
+- [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) — Codename IDs (`0`–`28`), CPUID & PCI Root Complex IDs, mailbox SMN addresses, and complete PM table version/size matrix.
+- [`docs/ABI_AND_SECURITY.md`](docs/ABI_AND_SECURITY.md) — `/dev/ryzen_smu` ioctl struct & security allowlist, `/sys/kernel/ryzen_smu_drv/` sysfs ABI, chunked `pm_table` semantics, return codes, module parameters, and `libsmu` C examples.
+- [`docs/rsmu_commands.md`](docs/rsmu_commands.md) — Generation-specific RSMU opcode reference, argument packing, and safety notes.
 
-For Matisse & Vermeer processors, there are several commands that are known to work. See
-[rsmu_commands.md](docs/rsmu_commands.md) for more information.
+---
 
-Commands may be executed either programatically using the library or under a shell by writing to the
-designated files.
+## License
 
-Example usage via shell:
-
-```sh
-# Note: Does not persist across reboots
-
-# Set the running PPT to 142 W (argument in milliwatts)
-printf '%0*x' 48 142000 | fold -w 2 | tac | tr -d '\n' | xxd -r -p | sudo tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\x53' | sudo tee /sys/kernel/ryzen_smu_drv/rsmu_cmd
-
-# Set the running TDC to 90 A (argument in milliamps)
-printf '%0*x' 48 90000 | fold -w 2 | tac | tr -d '\n' | xxd -r -p | sudo tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\x54' | sudo tee /sys/kernel/ryzen_smu_drv/rsmu_cmd
-
-# Set the running EDC to 140 A (argument in milliamps)
-printf '%0*x' 48 140000 | fold -w 2 | tac | tr -d '\n' | xxd -r -p | sudo tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\x55' | sudo tee /sys/kernel/ryzen_smu_drv/rsmu_cmd
-
-# Set the PBO Scalar to 2x
-# Calculation: 100 * scalar
-printf '%0*x' 48 200 | fold -w 2 | tac | tr -d '\n' | xxd -r -p | sudo tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\x58' | sudo tee /sys/kernel/ryzen_smu_drv/rsmu_cmd
-```
-
-As to the rest of the commands, we leave that as an exercise up to the user. :)
+- **Kernel driver (`drv.c`, `smu.c`, `smu.h`):** GNU General Public License v2.0 — see [`LICENSE`](LICENSE).
+- **UAPI header (`ryzen_smu_ioctl.h`):** `GPL-2.0 WITH Linux-syscall-note`.
+- **Userspace library (`lib/`):** GNU General Public License v3.0 — see [`lib/LICENSE`](lib/LICENSE).
