@@ -32,7 +32,7 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.3.6");
+MODULE_VERSION("0.4.0");
 MODULE_LICENSE("GPL");
 
 #define PCI_DEVICE_ID_AMD_17H_ROOT          0x1450

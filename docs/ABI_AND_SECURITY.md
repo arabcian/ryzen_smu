@@ -126,7 +126,7 @@ All binary files use **host (little-endian)** byte order.
 
 | Attribute | Mode | Encoding | Description |
 | :--- | :---: | :--- | :--- |
-| `drv_version` | `0444` | ASCII (`"0.3.6\n"`) | Kernel module version string. |
+| `drv_version` | `0444` | ASCII (`"0.4.0\n"`) | Kernel module version string. |
 | `version` | `0444` | ASCII (`"98.79.0\n"`) | SMU firmware version (queried from MP1, or RSMU when `mp1_if_version == 5`). No `"SMU v"` prefix. |
 | `mp1_if_version` | `0444` | ASCII (`"0\n"`–`"5\n"`) | MP1 interface version: `0`=v9, `1`=v10, `2`=v11, `3`=v12, `4`=v13, `5`=disabled/undefined (`IF_VERSION_COUNT`). |
 | `codename` | `0444` | ASCII (`"00\n"`–`"28\n"`) | Zero-padded 2-digit decimal index into `enum smu_processor_codename` ([Hardware Matrix](HARDWARE_MATRIX.md)). |
@@ -187,7 +187,7 @@ echo 16384 | sudo tee /sys/module/ryzen_smu/parameters/smu_timeout_attempts
 
 ## Userspace C Library (`libsmu`)
 
-[`lib/libsmu.h`](../lib/libsmu.h) and [`lib/libsmu.c`](../lib/libsmu.c) (`GPL-3.0`) provide a thread-safe C wrapper supporting driver ABIs `0.1.7`, `0.2.x`, and `0.3.x`. When `/dev/ryzen_smu` is present, `libsmu` uses `RYZEN_SMU_TRANSACTION` automatically and handles chunked `pm_table` reads and `-EAGAIN` restarts.
+[`lib/libsmu.h`](../lib/libsmu.h) and [`lib/libsmu.c`](../lib/libsmu.c) (`GPL-3.0`) provide a thread-safe C wrapper supporting driver ABIs `0.1.7` and `0.2.x`–`0.4.x`. When `/dev/ryzen_smu` is present, `libsmu` uses `RYZEN_SMU_TRANSACTION` automatically (falling back to `O_RDONLY` on `EACCES`/`EPERM`) and handles chunked `pm_table` reads and `-EAGAIN` restarts.
 
 ```c
 #include <stdio.h>

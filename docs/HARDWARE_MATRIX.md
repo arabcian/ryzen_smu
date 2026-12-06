@@ -1,6 +1,6 @@
 # Supported AMD Ryzen Hardware Matrix
 
-This document is the authoritative hardware reference for **`brauliobo/ryzen_smu`**, derived directly from [`drv.c`](../drv.c), [`smu.c`](../smu.c), and [`smu.h`](../smu.h). Unrecognized CPUID family/model pairs are rejected cleanly (`-ENODEV`) rather than guessing mailbox register addresses.
+This document is the authoritative hardware reference for `ryzen_smu`, derived directly from [`drv.c`](../drv.c), [`smu.c`](../smu.c), [`smu_platforms.h`](../smu_platforms.h), and [`smu.h`](../smu.h). Unrecognized CPUID family/model pairs are rejected cleanly (`-ENODEV`) rather than guessing mailbox register addresses.
 
 > **Looking for high-level Curve Optimizer, Curve Shaper, or PBO tuning support?** See [`zensmu`'s Hardware Matrix](https://github.com/brauliobo/zensmu/blob/main/docs/HARDWARE_MATRIX.md).
 

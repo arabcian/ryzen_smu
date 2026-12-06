@@ -97,7 +97,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     if (sscanf(rd_buf, "%u.%u.%u%n", &ver_maj, &ver_min, &ver_rev, &version_end) != 3 ||
         strcmp(rd_buf + version_end, "\n") != 0 ||
         ver_maj != 0 || ver_rev > 255 ||
-        (ver_min != 2 && ver_min != 3 && !(ver_min == 1 && ver_rev == 7)))
+        ((ver_min < 2 || ver_min > 4) && !(ver_min == 1 && ver_rev == 7)))
         return SMU_Return_DriverVersion;
 
     obj->driver_version = ver_maj << 16 | ver_min << 8 | ver_rev;
