@@ -11,6 +11,12 @@ esac
 VER="@VERSION@"
 KERNEL="$(uname -r)"
 pending=/run/ryzen-smu-dkms.reload
+upgrading=/run/ryzen-smu-dkms.upgrade
+# RPM runs the old %preun after this; record which version replaces it, even if the build fails.
+case "${1:-}" in
+    ""|*[!0-9]*|0|1) ;;
+    *) (umask 077; printf '%s\n' "${VER}" > "$upgrading") 2>/dev/null || : ;;
+esac
 # Sysfs creates a directory for each load. Only retry unloading the same instance.
 module_instance() { stat -Lc '%d:%i' /sys/module/ryzen_smu 2>/dev/null; }
 running="$(module_instance)" || running=
