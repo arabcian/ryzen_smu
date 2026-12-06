@@ -1,5 +1,5 @@
 MOD 				:= ryzen_smu
-VERSION				:= 0.3.2
+VERSION				:= 0.3.3
 TARGET				:= $(shell uname -r)
 DKMS_ROOT_PATH			:= /usr/src/$(MOD)-$(VERSION)
 DKMS_STAGE_DIR			?= $(DKMS_ROOT_PATH)
