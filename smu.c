@@ -327,6 +327,9 @@ int smu_resolve_cpu_class(struct pci_dev *dev) {
     case 0x31:
       g_smu.codename = CODENAME_CASTLEPEAK;
       break;
+    case 0x47: // Cyan Skillfish / Oberon (e.g. AMD BC-250)
+      g_smu.codename = CODENAME_CYANSKILLFISH;
+      break;
     case 0x60:
       g_smu.codename = CODENAME_RENOIR;
       break;
@@ -473,6 +476,7 @@ int smu_init(struct pci_dev *dev) {
   case CODENAME_STRIXPOINT:
   case CODENAME_HAWKPOINT:
   case CODENAME_STRIXHALO:
+  case CODENAME_CYANSKILLFISH:
     g_smu.addr_rsmu_mb_cmd = 0x3B10A20;
     g_smu.addr_rsmu_mb_rsp = 0x3B10A80;
     g_smu.addr_rsmu_mb_args = 0x3B10A88;
@@ -531,6 +535,7 @@ LOG_RSMU:
   case CODENAME_HAWKPOINT:
   case CODENAME_STRIXHALO:
   case CODENAME_SHIMADAPEAK: // HSMP address unpublished for this part
+  case CODENAME_CYANSKILLFISH: // Semi-custom APU; HSMP unused
     goto MP1_DETECT;
   default:
     pr_err("Unknown processor codename: %d", g_smu.codename);
@@ -602,9 +607,10 @@ MP1_DETECT:
     g_smu.addr_mp1_mb_args = 0x3b10998;
     break;
   case CODENAME_SHIMADAPEAK:
-    // MP1 mailbox address is unpublished for this part. Leaving it undefined
-    // makes smu_send_command() refuse MP1 requests; the interface version
-    // stays IF_VERSION_COUNT ("none").
+  case CODENAME_CYANSKILLFISH:
+    // MP1 mailbox address is unpublished (Shimada Peak) or owned by amdgpu
+    // (Cyan Skillfish). Leaving it undefined makes smu_send_command() refuse
+    // MP1 requests; the interface version stays IF_VERSION_COUNT ("none").
     g_smu.mp1_if_ver = IF_VERSION_COUNT;
     break;
   default:
@@ -677,6 +683,8 @@ const char *getCodeName(enum smu_processor_codename codename) {
     return "Strix Halo";
   case CODENAME_SHIMADAPEAK:
     return "Shimada Peak";
+  case CODENAME_CYANSKILLFISH:
+    return "Cyan Skillfish";
   default:
     return "Undefined";
   }
@@ -1355,6 +1363,10 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
     // Values up to 0xFF are SMU return codes, not addresses. Never hand the
     // value back as a status: a base of 0x01 would otherwise read as
     // SMU_Return_OK.
+    if (g_smu.pm_dram_base == SMU_Return_Unsupported) {
+      g_smu.pm_dram_base = 0;
+      return SMU_Return_Unsupported;
+    }
     if (g_smu.pm_dram_base <= 0xFF) {
       pr_err("Unable to receive the DRAM base address: %llX\n",
              g_smu.pm_dram_base);

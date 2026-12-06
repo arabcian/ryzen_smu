@@ -210,6 +210,17 @@ int main(void) {
         tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x01 };
         assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
 
+        /* Cyan Skillfish (BC-250): RSMU 0x01/0x02 allowed unprivileged; MP1 and unknown RSMU ops denied */
+        g_smu.codename = CODENAME_CYANSKILLFISH;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x02 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x98 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
         /* Mailbox isolation on Phoenix: RSMU 0x14 (GetFusedApuSlow) allowed, MP1 0x14 (SetStapm) denied */
         g_smu.codename = CODENAME_PHOENIX;
         tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x14 };

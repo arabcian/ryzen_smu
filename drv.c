@@ -32,7 +32,7 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.3.3");
+MODULE_VERSION("0.3.4");
 MODULE_LICENSE("GPL");
 
 #define MSEC_TO_NSEC(x)                    (x * 1000000)
@@ -40,6 +40,7 @@ MODULE_LICENSE("GPL");
 
 #define PCI_DEVICE_ID_AMD_17H_ROOT          0x1450
 #define PCI_DEVICE_ID_AMD_17H_M10H_ROOT     0x15d0
+#define PCI_DEVICE_ID_AMD_17H_M47H_ROOT     0x13e0
 #define PCI_DEVICE_ID_AMD_17H_M60H_ROOT     0x1630
 #define PCI_DEVICE_ID_AMD_17H_M30H_ROOT     0x1480
 
@@ -201,7 +202,8 @@ static bool smu_is_readonly_transaction(enum smu_processor_codename codename,
     }
 
     if (tx->kind == RYZEN_SMU_MP1) {
-        if (codename == CODENAME_SHIMADAPEAK)
+        if (codename == CODENAME_SHIMADAPEAK ||
+            codename == CODENAME_CYANSKILLFISH)
             return false;
         if (op == 0x01 || op == 0x02) /* TestMessage, GetSmuVersion */
             return true;
@@ -811,6 +813,7 @@ static struct pci_device_id ryzen_smu_id_table[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_M10H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_M30H_ROOT) },
+    { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_M47H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_M60H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_1AH_M00H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_1AH_M20H_ROOT) },

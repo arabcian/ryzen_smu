@@ -571,6 +571,8 @@ const char* smu_codename_to_str(smu_obj_t* obj) {
             return "Chagall";
         case CODENAME_SHIMADAPEAK:
             return "Shimada Peak";
+        case CODENAME_CYANSKILLFISH:
+            return "Cyan Skillfish";
         default:
             return "Undefined";
     }
