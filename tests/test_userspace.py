@@ -65,7 +65,7 @@ class UserspaceTests(unittest.TestCase):
             line for line in (ROOT / "lib/libsmu.h").read_text().splitlines()
             if line.startswith("#define LIBSMU_SUPPORTED_DRIVER_VERSION")
         ))
-        for version in ("0.1.7\n", "0.2.0\n", "0.2.2\n", "0.3.0\n", "0.3.1\n", "0.3.2\n", "0.3.3\n", "0.3.4\n", "0.3.5\n"):
+        for version in ("0.1.7\n", "0.2.0\n", "0.2.2\n", "0.3.0\n", "0.3.1\n", "0.3.2\n", "0.3.3\n", "0.3.4\n", "0.3.5\n", "0.3.6\n"):
             with self.subTest(version=version):
                 self.lib_case("version", version)
         self.lib_case("unsupported", "0.4.0\n")
@@ -124,16 +124,25 @@ class UserspaceTests(unittest.TestCase):
     def test_driver_control_and_transfer_results(self):
         smu = (ROOT / "smu.c").read_text()
         drv = (ROOT / "drv.c").read_text()
-        parts = [smu[smu.index("static struct {"):smu.index("// Both mutexes")]]
+        parts = [
+            '#include "smu_platforms.h"',
+            smu[smu.index("static struct {"):smu.index("/* Separate mutexes:")],
+        ]
         for source, signature in (
             (smu, "enum smu_processor_codename smu_get_codename("),
+            (smu, "const char *getCodeName("),
             (smu, "enum smu_return_val smu_send_command("),
             (smu, "u32 smu_update_pmtable_size("),
             (smu, "enum smu_return_val smu_read_pm_table("),
             (drv, "static bool smu_is_readonly_transaction("),
             (drv, "static long transaction_ioctl("),
-            (drv, "static ssize_t smn_store("),
+            (drv, "static ssize_t smu_cmd_show_common("),
+            (drv, "static ssize_t smu_cmd_store_common("),
+            (drv, "static ssize_t smu_args_show("),
+            (drv, "static ssize_t smu_args_store("),
             (drv, "static ssize_t smn_show("),
+            (drv, "static ssize_t smn_store("),
+            (drv, "static umode_t drv_attr_is_visible("),
             (drv, "static int set_timeout_attempts("),
         ):
             start = source.index(signature)

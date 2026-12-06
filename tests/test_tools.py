@@ -96,6 +96,7 @@ class ToolsTests(unittest.TestCase):
             for model, name in [
                 (22, "Strix Point"),
                 (27, "Shimada Peak"),
+                (28, "Cyan Skillfish"),
                 (99, "Unknown (99)"),
             ]:
                 node.write_text(f"{model:02d}\n")

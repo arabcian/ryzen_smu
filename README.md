@@ -88,7 +88,7 @@ Check kernel logs (`dmesg`) after loading the module:
 
 ```bash
 sudo dmesg | grep ryzen_smu
-# ryzen_smu: loading version: 0.3.5
+# ryzen_smu: loading version: 0.3.6
 # ryzen_smu: CPUID: family 0x1A, model 0x44, stepping 0x0, package 0x0
 # ryzen_smu: Family Codename: GraniteRidge
 # ryzen_smu: SMU v98.79.0
@@ -98,7 +98,7 @@ Inspect the exposed sysfs attributes and character device:
 
 ```bash
 ls -la /dev/ryzen_smu /sys/kernel/ryzen_smu_drv
-cat /sys/kernel/ryzen_smu_drv/drv_version     # e.g. 0.3.5
+cat /sys/kernel/ryzen_smu_drv/drv_version     # e.g. 0.3.6
 cat /sys/kernel/ryzen_smu_drv/version         # e.g. 98.79.0
 cat /sys/kernel/ryzen_smu_drv/codename        # e.g. 23
 cat /sys/kernel/ryzen_smu_drv/mp1_if_version  # 0..4 (v9..v13), or 5 when MP1 is disabled

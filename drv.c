@@ -32,11 +32,8 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.3.5");
+MODULE_VERSION("0.3.6");
 MODULE_LICENSE("GPL");
-
-#define MSEC_TO_NSEC(x)                    (x * 1000000)
-
 
 #define PCI_DEVICE_ID_AMD_17H_ROOT          0x1450
 #define PCI_DEVICE_ID_AMD_17H_M10H_ROOT     0x15d0
@@ -56,8 +53,6 @@ MODULE_LICENSE("GPL");
 #define PCI_DEVICE_ID_AMD_MI200_ROOT        0x14bb
 #define PCI_DEVICE_ID_AMD_MI300_ROOT        0x14f8
 
-#define MAX_ATTRS_LEN                      12
-
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
     #error "Unsupported kernel version. Minimum: v4.19"
 #endif
@@ -71,11 +66,11 @@ MODULE_LICENSE("GPL");
 
 #define __RO_ATTR(attr) \
     static struct kobj_attribute dev_attr_##attr = \
-        __ATTR(attr, S_IRUSR | S_IRGRP | S_IROTH, attr##_show, attr_store_null);
+        __ATTR(attr, S_IRUSR | S_IRGRP | S_IROTH, attr##_show, NULL)
 
 #define __RW_ATTR(attr) \
     static struct kobj_attribute dev_attr_##attr = \
-        __ATTR(attr, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, attr##_show, attr##_store);
+        __ATTR(attr, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH, attr##_show, attr##_store)
 
 static struct ryzen_smu_data {
     struct pci_dev*         device;
@@ -84,6 +79,7 @@ static struct ryzen_smu_data {
     char                    smu_version[64];
     smu_req_args_t          smu_args;
     u32                     smu_rsp;
+    bool                    rsmu_available;
 
     atomic64_t              smn_result;
 
@@ -92,33 +88,25 @@ static struct ryzen_smu_data {
     size_t                  pm_table_read_size;
     bool                    pm_table_file;
 } g_driver = {
-    .device               = NULL,
-
-    .drv_kobj             = NULL,
-
-    .smu_version          = { 0 },
-    .smu_args             = { .args = { 0, 0, 0, 0, 0, 0 } },
     .smu_rsp              = SMU_Return_OK,
-
     .smn_result           = ATOMIC64_INIT(0),
-
-    .pm_table             = NULL,
-    .pm_table_version     = 0,
     .pm_table_read_size   = PM_TABLE_MAX_SIZE,
-    .pm_table_file        = false,
 };
 
 /* SMU Command Parameters. */
 uint smu_timeout_attempts = 8192;
 
-/* Serialize transactions with device removal. The mailbox and SMN primitives
- * also serialize the underlying hardware access with existing sysfs users. */
+/* Serialize /dev/ryzen_smu transactions with device removal. */
 static DEFINE_MUTEX(transaction_mutex);
 static unsigned long transaction_generation;
 static bool transaction_ready;
 
+/* Serialize legacy multi-file sysfs mailbox state (smu_args + smu_rsp). */
+static DEFINE_MUTEX(sysfs_cmd_mutex);
+
 static int transaction_open(struct inode *inode, struct file *file) {
     int ret = 0;
+
     mutex_lock(&transaction_mutex);
     if (transaction_ready)
         file->private_data = (void *)transaction_generation;
@@ -314,10 +302,6 @@ static struct miscdevice transaction_device = {
     .mode = 0644,
 };
 
-static ssize_t attr_store_null(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    return 0;
-}
-
 static ssize_t drv_version_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
     return sprintf(buff, "%s\n", THIS_MODULE->version);
 }
@@ -340,13 +324,10 @@ static unsigned int pm_passes_open;      /* incomplete reads of the current gene
 static unsigned long pm_last_refresh;    /* jiffies of the last refresh */
 static unsigned long pm_generation = 1;
 
-/* PM tables can exceed a page (Storm Peak 0x1E3C), so the table is a binary attribute: the kernel
- * serves it in page-sized chunks and, because .size is set before the file is created, clamps every
- * read to the table. Readers start at offset 0 and read until they have pm_table_size bytes (see
- * lib/libsmu.c): the read at offset 0 refreshes the table from the SMU, the following chunks of the
- * same pass serve that snapshot. So that overlapping readers do not tear each other's passes, the
- * snapshot is held for up to one second while a pass is incomplete. After a refresh, a
- * continuation from the old generation returns -EAGAIN so the reader can restart at offset 0. */
+/* PM tables can exceed a page (Storm Peak 0x1E3C, Shimada Peak 0x2D74), so the table is a
+ * binary attribute served in page-sized chunks. Readers start at offset 0 and read until
+ * pm_table_size bytes are received. An incomplete pass holds the snapshot for up to one second;
+ * if a newer refresh replaces its snapshot, the next chunk returns -EAGAIN to restart at 0. */
 static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_CONST struct bin_attribute *attr,
                              char *buf, loff_t off, size_t count) {
     struct seq_file *seq = filp->private_data;
@@ -367,7 +348,6 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
     if (count > size - off)
         count = size - off;
 
-    /* A binary sysfs attribute leaves kernfs's per-open private slot available. */
     reader_generation = (unsigned long)of->priv;
     if (off == 0) {
         if (reader_generation == pm_generation && pm_passes_open)
@@ -423,99 +403,77 @@ static ssize_t pm_table_size_show(struct kobject *kobj, struct kobj_attribute *a
     return sz;
 }
 
-static ssize_t rsmu_cmd_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
+/* Legacy sysfs mailbox compat layer (used by older zensmu and libsmu < 0.3.0). */
+static ssize_t smu_cmd_show_common(char *buff) {
+    u32 rsp;
 
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
+    mutex_lock(&sysfs_cmd_mutex);
+    rsp = g_driver.smu_rsp;
+    mutex_unlock(&sysfs_cmd_mutex);
+
+    memcpy(buff, &rsp, sizeof(rsp));
+    return sizeof(rsp);
 }
 
-static ssize_t rsmu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
+static ssize_t smu_cmd_store_common(const char *buff, size_t count, enum smu_mailbox mb) {
     u32 op;
 
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32):
-            op = *(u32*)buff;
-            break;
-        case sizeof(u8):
-            op = *(u8*)buff;
-            break;
-        default:
-            return 0;
+    if (count == sizeof(u32)) {
+        memcpy(&op, buff, sizeof(op));
+    } else if (count == sizeof(u8)) {
+        op = (u8)buff[0];
+    } else {
+        return -EINVAL;
     }
 
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_RSMU);
+    mutex_lock(&sysfs_cmd_mutex);
+    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, mb);
+    mutex_unlock(&sysfs_cmd_mutex);
     return count;
+}
+
+static ssize_t rsmu_cmd_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
+    return smu_cmd_show_common(buff);
+}
+
+static ssize_t rsmu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr,
+                              const char *buff, size_t count) {
+    return smu_cmd_store_common(buff, count, MAILBOX_TYPE_RSMU);
 }
 
 static ssize_t mp1_smu_cmd_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
-
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
+    return smu_cmd_show_common(buff);
 }
 
-static ssize_t mp1_smu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    u32 op;
-
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32):
-            op = *(u32*)buff;
-            break;
-        case sizeof(u8):
-            op = *(u8*)buff;
-            break;
-        default:
-            return 0;
-    }
-
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_MP1);
-    return count;
+static ssize_t mp1_smu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr,
+                                 const char *buff, size_t count) {
+    return smu_cmd_store_common(buff, count, MAILBOX_TYPE_MP1);
 }
 
-static ssize_t hsmp_smu_cmd_show(struct kobject* kobj, struct kobj_attribute* attr, char* buff) {
-    ssize_t sz = sizeof(g_driver.smu_rsp);
-
-    memcpy(buff, &g_driver.smu_rsp, sz);
-    return sz;
+static ssize_t hsmp_smu_cmd_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
+    return smu_cmd_show_common(buff);
 }
 
-static ssize_t hsmp_smu_cmd_store(struct kobject* kobj, struct kobj_attribute* attr, const char* buff, size_t count) {
-    u32 op;
-
-    // To date, there has never been a command that actually exceeds FFh
-    //  so 32 bits is overkill but still support it.
-    switch (count) {
-        case sizeof(u32) :
-            op = *(u32*)buff;
-            break;
-            case sizeof(u8) :
-                op = *(u8*)buff;
-                break;
-            default:
-                return 0;
-    }
-
-    g_driver.smu_rsp = smu_send_command(g_driver.device, op, &g_driver.smu_args, MAILBOX_TYPE_HSMP);
-    return count;
+static ssize_t hsmp_smu_cmd_store(struct kobject *kobj, struct kobj_attribute *attr,
+                                  const char *buff, size_t count) {
+    return smu_cmd_store_common(buff, count, MAILBOX_TYPE_HSMP);
 }
 
 static ssize_t smu_args_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smu_args);
-
-    memcpy(buff, &g_driver.smu_args.args, sz);
-    return sz;
+    mutex_lock(&sysfs_cmd_mutex);
+    memcpy(buff, g_driver.smu_args.args, sizeof(g_driver.smu_args.args));
+    mutex_unlock(&sysfs_cmd_mutex);
+    return sizeof(g_driver.smu_args.args);
 }
 
-static ssize_t smu_args_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    if (count != sizeof(u32) * 6)
-        return 0;
+static ssize_t smu_args_store(struct kobject *kobj, struct kobj_attribute *attr,
+                              const char *buff, size_t count) {
+    if (count != sizeof(g_driver.smu_args.args))
+        return -EINVAL;
 
+    mutex_lock(&sysfs_cmd_mutex);
     memcpy(g_driver.smu_args.args, buff, count);
+    mutex_unlock(&sysfs_cmd_mutex);
     return count;
 }
 
@@ -530,8 +488,8 @@ static ssize_t smn_show(struct kobject *kobj, struct kobj_attribute *attr, char 
     return sizeof(value);
 }
 
-static ssize_t smn_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff,
-size_t count) {
+static ssize_t smn_store(struct kobject *kobj, struct kobj_attribute *attr,
+                         const char *buff, size_t count) {
     u32 address, value;
     enum smu_return_val status;
 
@@ -553,48 +511,47 @@ size_t count) {
     return count;
 }
 
-__RO_ATTR (drv_version);
-__RO_ATTR (version);
-__RO_ATTR (mp1_if_version);
-__RO_ATTR (codename);
+__RO_ATTR(drv_version);
+__RO_ATTR(version);
+__RO_ATTR(mp1_if_version);
+__RO_ATTR(codename);
+__RO_ATTR(pm_table_size);
+__RO_ATTR(pm_table_version);
 
-__RO_ATTR (pm_table_size);
-__RO_ATTR (pm_table_version);
+__RW_ATTR(rsmu_cmd);
+__RW_ATTR(mp1_smu_cmd);
+__RW_ATTR(hsmp_smu_cmd);
+__RW_ATTR(smu_args);
+__RW_ATTR(smn);
 
-__RW_ATTR (rsmu_cmd);
-__RW_ATTR (mp1_smu_cmd);
-__RW_ATTR (hsmp_smu_cmd);
-__RW_ATTR (smu_args);
-
-__RW_ATTR (smn);
-
-static struct attribute *drv_attrs[MAX_ATTRS_LEN] = {
+static struct attribute *drv_attrs[] = {
     &dev_attr_drv_version.attr,
     &dev_attr_version.attr,
     &dev_attr_mp1_if_version.attr,
     &dev_attr_codename.attr,
-
     &dev_attr_smu_args.attr,
     &dev_attr_mp1_smu_cmd.attr,
     &dev_attr_hsmp_smu_cmd.attr,
-
     &dev_attr_smn.attr,
-
-    // -- NOTE: Do not edit below here. --
-
-    // RSMU Optional Pointer
-    NULL,
-
-    // PM Table Optional Pointers (size, version; the table itself is a binary attribute)
-    NULL,
-    NULL,
-
-    // Termination Pointer
+    &dev_attr_rsmu_cmd.attr,
+    &dev_attr_pm_table_size.attr,
+    &dev_attr_pm_table_version.attr,
     NULL,
 };
 
+static umode_t drv_attr_is_visible(struct kobject *kobj, struct attribute *attr, int index) {
+    if (attr == &dev_attr_rsmu_cmd.attr)
+        return g_driver.rsmu_available ? attr->mode : 0;
+    if (attr == &dev_attr_pm_table_size.attr)
+        return g_driver.pm_table_file ? attr->mode : 0;
+    if (attr == &dev_attr_pm_table_version.attr)
+        return (g_driver.pm_table_file && g_driver.pm_table_version) ? attr->mode : 0;
+    return attr->mode;
+}
+
 static struct attribute_group drv_attr_group = {
     .attrs = drv_attrs,
+    .is_visible = drv_attr_is_visible,
 };
 
 static int ryzen_smu_get_version(enum smu_mailbox mb, int show) {
@@ -603,19 +560,20 @@ static int ryzen_smu_get_version(enum smu_mailbox mb, int show) {
     ver = smu_get_version(g_driver.device, mb);
     if (ver >= 0xF0 && ver <= 0xFF) {
         pr_err("Failed to query the %sSMU version: %d",
-            mb == MAILBOX_TYPE_RSMU ? "R" : "MP1 ", ver);
+               mb == MAILBOX_TYPE_RSMU ? "R" : "MP1 ", ver);
         return -EINVAL;
     }
 
-    // In case this just tests for mailbox functionality, we don't need to output anything.
     if (show) {
         if (ver <= 0x0F)
             sprintf(g_driver.smu_version, "%d", ver);
         else if (ver & 0xFF000000)
             sprintf(g_driver.smu_version, "%d.%d.%d.%d",
-                (ver >> 24) & 0xff, (ver >> 16) & 0xff, (ver >> 8) & 0xff, ver & 0xff);
+                    (ver >> 24) & 0xff, (ver >> 16) & 0xff,
+                    (ver >> 8) & 0xff, ver & 0xff);
         else
-            sprintf(g_driver.smu_version, "%d.%d.%d", (ver >> 16) & 0xff, (ver >> 8) & 0xff, ver & 0xff);
+            sprintf(g_driver.smu_version, "%d.%d.%d",
+                    (ver >> 16) & 0xff, (ver >> 8) & 0xff, ver & 0xff);
 
         pr_info("SMU v%s", g_driver.smu_version);
     }
@@ -627,30 +585,24 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
     enum smu_return_val ret;
     int err;
 
-    // Singleton driver: the first root complex to claim the state owns it. Parts
-    // with several matching root complexes probe more than once, concurrently
-    // under asynchronous probing, so the claim is an atomic compare-and-swap. A
-    // later probe returns -ENODEV (which the driver core logs at debug level
-    // only) and must neither overwrite the first device's pointer nor tear its
-    // state down when its own kobject creation fails on the duplicate name.
+    /* Singleton driver: first root complex to claim state owns it. */
     if (cmpxchg(&g_driver.device, NULL, dev) != NULL)
         return -ENODEV;
 
-    // The optional attribute slots are filled only by the probe that creates the files.
-    drv_attrs[MAX_ATTRS_LEN - 4] = NULL;
-    drv_attrs[MAX_ATTRS_LEN - 3] = NULL;
-    drv_attrs[MAX_ATTRS_LEN - 2] = NULL;
+    g_driver.rsmu_available = false;
+    g_driver.pm_table_file = false;
+    g_driver.pm_table_version = 0;
+    g_driver.pm_table_read_size = PM_TABLE_MAX_SIZE;
+    dev_battr_pm_table.size = 0;
 
     pr_info("loading version: %s", THIS_MODULE->version);
 
-    // Detect processor class & figure out MP1/RSMU support.
     if (smu_init(g_driver.device) != 0) {
         pr_err("Failed to initialize the SMU for use");
         g_driver.device = NULL;
         return -ENODEV;
     }
 
-    // Check if MP1 is working as we guarantee this support, where the mailbox is known.
     if (smu_mp1_available()) {
         if (ryzen_smu_get_version(MAILBOX_TYPE_MP1, 1) != 0) {
             pr_err("Failed to obtain the SMU version");
@@ -658,68 +610,45 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
             g_driver.device = NULL;
             return -EINVAL;
         }
-    }
-    else
+    } else {
         pr_info("MP1 mailbox unknown on this platform, disabled");
-
-    // Check if RSMU is valid to determine if to skip PM table setup. Without
-    // MP1 the RSMU version is the only one there is, so it is shown.
-    if (ryzen_smu_get_version(MAILBOX_TYPE_RSMU, !smu_mp1_available()) == 0) {
-        // We do something absolutely stupid here and use relative offsets to overwrite offsets
-        //  in the drv_attrs[] array.
-        //
-        // This shouldn't *typically* cause errors unless the array structure is messed with.
-        // So, we left a warning above to not touch it.
-        drv_attrs[MAX_ATTRS_LEN - 4] = &dev_attr_rsmu_cmd.attr;
     }
-    else {
+
+    if (ryzen_smu_get_version(MAILBOX_TYPE_RSMU, !smu_mp1_available()) == 0) {
+        g_driver.rsmu_available = true;
+    } else {
         pr_info("RSMU Mailbox: Disabled or not responding to commands.");
         goto _CONTINUE_SETUP;
     }
 
-    // Probe PM table support cleanly in base-first order:
-    // Query version (if supported) first, then let smu_read_pm_table() fetch the DRAM
-    // base address and perform a single TransferTableSmu2Dram. Issuing an extra
-    // transfer before the DRAM base query triggers 0xFD (CmdRejectedPrereq) on Zen 5
-    // (Granite Ridge, Shimada Peak) either due to base-first ordering or transfer cooldown.
+    /* Probe PM table support cleanly in base-first order. */
     ret = smu_get_pm_table_version(g_driver.device, &g_driver.pm_table_version);
     if (ret == SMU_Return_OK || ret == SMU_Return_Unsupported) {
         g_driver.pm_table = kzalloc(PM_TABLE_MAX_SIZE, GFP_KERNEL);
-        if (g_driver.pm_table == NULL) {
-            pr_err("Unable to allocate kernel buffer for PM table mapping -- disabling PM table "
-                "feature");
+        if (!g_driver.pm_table) {
+            pr_err("Unable to allocate kernel buffer for PM table mapping -- disabling PM table feature");
             goto _CONTINUE_SETUP;
         }
 
-        // Perform an initial fill of the data (queries DRAM base + single transfer).
         pr_debug("Probing the PM table for state changes");
         ret = smu_read_pm_table(dev, g_driver.pm_table, &g_driver.pm_table_read_size);
         if (ret == SMU_Return_OK) {
             pr_debug("Probe succeeded: read %zu bytes", g_driver.pm_table_read_size);
-
-            // A non-zero size publishes the binary pm_table attribute below; the size and
-            // version attributes follow it only if that file was created.
             dev_battr_pm_table.size = g_driver.pm_table_read_size;
-        }
-        else if (ret == SMU_Return_Unsupported) {
-            pr_debug("Notice: PM tables are not supported for the current platform (%d)", ret);
+        } else {
+            if (ret == SMU_Return_Unsupported)
+                pr_debug("Notice: PM tables are not supported for the current platform (%d)", ret);
+            else
+                pr_err("Failed to probe the PM table -- disabling feature (%d)", ret);
             kfree(g_driver.pm_table);
             g_driver.pm_table = NULL;
             g_driver.pm_table_version = 0;
         }
-        else {
-            pr_err("Failed to probe the PM table -- disabling feature (%d)", ret);
-            kfree(g_driver.pm_table);
-            g_driver.pm_table = NULL;
-            g_driver.pm_table_version = 0;
-        }
-    }
-    else {
+    } else {
         pr_debug("Notice: PM tables are not supported for the current platform (%d)", ret);
     }
 
 _CONTINUE_SETUP:
-    // Allocate the sysfs attr group with the parameters for use
     g_driver.drv_kobj = kobject_create_and_add("ryzen_smu_drv", kernel_kobj);
     if (!g_driver.drv_kobj) {
         pr_err("Unable to create sysfs interface");
@@ -727,17 +656,13 @@ _CONTINUE_SETUP:
         goto FAIL;
     }
 
-    // The table file first: its size and version attributes are only offered when it exists.
+    /* Create pm_table bin_attribute first so drv_attr_is_visible() sees pm_table_file. */
     if (dev_battr_pm_table.size) {
         if (sysfs_create_bin_file(g_driver.drv_kobj, &dev_battr_pm_table)) {
             pr_err("Unable to create the pm_table attribute -- disabling feature");
             dev_battr_pm_table.size = 0;
-        }
-        else {
+        } else {
             g_driver.pm_table_file = true;
-            drv_attrs[MAX_ATTRS_LEN - 3] = &dev_attr_pm_table_size.attr;
-            if (g_driver.pm_table_version)
-                drv_attrs[MAX_ATTRS_LEN - 2] = &dev_attr_pm_table_version.attr;
         }
     }
 
@@ -777,6 +702,7 @@ FAIL:
         g_driver.pm_table = NULL;
     }
     dev_battr_pm_table.size = 0;
+    g_driver.rsmu_available = false;
     smu_cleanup();
     g_driver.device = NULL;
     return err;
@@ -787,7 +713,7 @@ static void ryzen_smu_remove(struct pci_dev *dev) {
     transaction_ready = false;
     mutex_unlock(&transaction_mutex);
     misc_deregister(&transaction_device);
-    // Free allocated resources as well as the SMU
+
     if (g_driver.pm_table_file) {
         sysfs_remove_bin_file(g_driver.drv_kobj, &dev_battr_pm_table);
         g_driver.pm_table_file = false;
@@ -804,9 +730,7 @@ static void ryzen_smu_remove(struct pci_dev *dev) {
         g_driver.drv_kobj = NULL;
     }
 
-    drv_attrs[MAX_ATTRS_LEN - 4] = NULL;
-    drv_attrs[MAX_ATTRS_LEN - 3] = NULL;
-    drv_attrs[MAX_ATTRS_LEN - 2] = NULL;
+    g_driver.rsmu_available = false;
     pm_passes_open = 0;
 
     smu_cleanup();
@@ -841,8 +765,6 @@ static struct pci_driver ryzen_smu_driver = {
 };
 
 static int __init ryzen_smu_driver_init(void) {
-    // By default the driver will not be used to communicate with the
-    //  northbridge so we forcefully tell the system to use it.
     if (pci_register_driver(&ryzen_smu_driver) < 0) {
         pr_err("Failed to register the PCI driver.");
         return 1;
@@ -861,6 +783,7 @@ module_exit(ryzen_smu_driver_exit);
 static int set_timeout_attempts(const char *value, const struct kernel_param *param) {
     unsigned int attempts;
     int err = kstrtouint(value, 0, &attempts);
+
     if (err)
         return err;
     WRITE_ONCE(*(unsigned int *)param->arg, clamp(attempts, (unsigned int)SMU_RETRIES_MIN,
@@ -872,5 +795,6 @@ static const struct kernel_param_ops timeout_ops = {
     .set = set_timeout_attempts,
     .get = param_get_uint,
 };
-module_param_cb(smu_timeout_attempts, &timeout_ops, &smu_timeout_attempts, 0644);
+
+module_param_cb(smu_timeout_attempts, &timeout_ops, &smu_timeout_attempts, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
 MODULE_PARM_DESC(smu_timeout_attempts, "When executing an SMU command, the driver will retry this many times before considering a command to have timed out. Default: 8192");

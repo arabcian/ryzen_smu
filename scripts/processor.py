@@ -29,6 +29,7 @@ CODENAMES = (
     "Storm Peak",
     "Strix Halo",
     "Shimada Peak",
+    "Cyan Skillfish",
 )
 
 

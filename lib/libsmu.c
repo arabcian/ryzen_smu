@@ -257,23 +257,23 @@ void smu_free(smu_obj_t* obj) {
 }
 
 const char* smu_get_fw_version(smu_obj_t* obj) {
-    static char fw[32] = { 0 };
+    static _Thread_local char fw[32];
 
     if (!obj->init)
         return "Uninitialized";
 
     // Determine if this is a 24-bit or 32-bit version and show it accordingly.
     if (obj->smu_version <= 0x0F) {
-        sprintf(fw, "%u", obj->smu_version);
+        snprintf(fw, sizeof(fw), "%u", obj->smu_version);
     } else if (obj->smu_version & 0xff000000) {
-        sprintf(fw, "%d.%d.%d.%d",
+        snprintf(fw, sizeof(fw), "%u.%u.%u.%u",
             (obj->smu_version >> 24) & 0xff, (obj->smu_version >> 16) & 0xff,
             (obj->smu_version >> 8) & 0xff, obj->smu_version & 0xff);
-    }
-    else
-        sprintf(fw, "%d.%d.%d",
+    } else {
+        snprintf(fw, sizeof(fw), "%u.%u.%u",
             (obj->smu_version >> 16) & 0xff, (obj->smu_version >> 8) & 0xff,
             obj->smu_version & 0xff);
+    }
 
     return fw;
 }
@@ -282,6 +282,8 @@ const char* smu_get_fw_version(smu_obj_t* obj) {
  * path may be used. An ioctl error is final: the command may have run. */
 static int transact(struct ryzen_smu_transaction *tx) {
     int fd = open(TRANSACTION_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0 && (errno == EACCES || errno == EPERM))
+        fd = open(TRANSACTION_PATH, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return errno == ENOENT ? 0 : -1;
     int rc = ioctl(fd, RYZEN_SMU_TRANSACTION, tx);
