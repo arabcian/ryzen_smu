@@ -210,14 +210,23 @@ int main(void) {
         tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x01 };
         assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
 
-        /* Cyan Skillfish (BC-250): RSMU 0x01/0x02 allowed unprivileged; MP1 and unknown RSMU ops denied */
+        /* Cyan Skillfish (BC-250): verified read-only Queue 3 getters allowed unprivileged;
+         * mutating/high-risk RSMU opcodes and disabled MP1 denied. */
         g_smu.codename = CODENAME_CYANSKILLFISH;
-        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x01 };
-        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
-        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x02 };
-        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
-        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x98 };
-        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        for (size_t i = 0; i < 11; i++) {
+            static const u32 ops[] = {
+                0x01, 0x02, 0x36, 0x37, 0x3B, 0x40, 0x42, 0x43, 0x7F, 0x80, 0x8D,
+            };
+            tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = ops[i] };
+            assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+            assert(tx.status == SMU_Return_OK);
+        }
+        for (size_t i = 0; i < 5; i++) {
+            static const u32 denied[] = { 0x50, 0x77, 0x8B, 0x8F, 0x98 };
+            tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = denied[i] };
+            assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+            assert(transaction_ioctl(&rw_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        }
         tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x01 };
         assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
 

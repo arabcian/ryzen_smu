@@ -32,7 +32,7 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.3.4");
+MODULE_VERSION("0.3.5");
 MODULE_LICENSE("GPL");
 
 #define MSEC_TO_NSEC(x)                    (x * 1000000)
@@ -196,6 +196,10 @@ static bool smu_is_readonly_transaction(enum smu_processor_codename codename,
             return op == 0x20 || op == 0x0F || op == 0x42 || op == 0x82 ||
                    op == 0xDB || op == 0xC4 || op == 0x0B ||
                    (op >= 0x11 && op <= 0x16);
+        case CODENAME_CYANSKILLFISH:
+            return op == 0x36 || op == 0x37 || op == 0x3B || op == 0x40 ||
+                   op == 0x42 || op == 0x43 || op == 0x7F || op == 0x80 ||
+                   op == 0x8D;
         default:
             return false;
         }

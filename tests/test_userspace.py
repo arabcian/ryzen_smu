@@ -65,7 +65,7 @@ class UserspaceTests(unittest.TestCase):
             line for line in (ROOT / "lib/libsmu.h").read_text().splitlines()
             if line.startswith("#define LIBSMU_SUPPORTED_DRIVER_VERSION")
         ))
-        for version in ("0.1.7\n", "0.2.0\n", "0.2.2\n", "0.3.0\n", "0.3.1\n", "0.3.2\n", "0.3.3\n", "0.3.4\n"):
+        for version in ("0.1.7\n", "0.2.0\n", "0.2.2\n", "0.3.0\n", "0.3.1\n", "0.3.2\n", "0.3.3\n", "0.3.4\n", "0.3.5\n"):
             with self.subTest(version=version):
                 self.lib_case("version", version)
         self.lib_case("unsupported", "0.4.0\n")
