@@ -25,6 +25,7 @@
 #include <linux/sched.h>
 #include <linux/security.h>
 #include <linux/uaccess.h>
+#include <linux/capability.h>
 
 #include "smu.h"
 #include "ryzen_smu_ioctl.h"
@@ -35,14 +36,12 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.3.0");
+MODULE_VERSION("0.4.0");
 MODULE_LICENSE("GPL");
-
-#define MSEC_TO_NSEC(x)                    (x * 1000000)
-
 
 #define PCI_DEVICE_ID_AMD_17H_ROOT          0x1450
 #define PCI_DEVICE_ID_AMD_17H_M10H_ROOT     0x15d0
+#define PCI_DEVICE_ID_AMD_17H_M47H_ROOT     0x13e0
 #define PCI_DEVICE_ID_AMD_17H_M60H_ROOT     0x1630
 #define PCI_DEVICE_ID_AMD_17H_M30H_ROOT     0x1480
 
@@ -58,8 +57,6 @@ MODULE_LICENSE("GPL");
 #define PCI_DEVICE_ID_AMD_MI200_ROOT        0x14bb
 #define PCI_DEVICE_ID_AMD_MI300_ROOT        0x14f8
 
-#define MAX_ATTRS_LEN                      12
-
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 19, 0)
     #error "Unsupported kernel version. Minimum: v4.19"
 #endif
@@ -73,7 +70,7 @@ MODULE_LICENSE("GPL");
 
 #define __RO_ATTR(attr) \
     static struct kobj_attribute dev_attr_##attr = \
-        __ATTR(attr, S_IRUSR | S_IRGRP | S_IROTH, attr##_show, attr_store_null);
+        __ATTR(attr, S_IRUSR | S_IRGRP | S_IROTH, attr##_show, NULL)
 
 /* Check the current caller on each read, including reads at nonzero offsets. */
 #define __RAW_ATTR(attr, show) \
@@ -85,6 +82,7 @@ static struct ryzen_smu_data {
     struct kobject*         drv_kobj;
 
     char                    smu_version[64];
+    bool                    rsmu_available;
 
     u8*                     pm_table;
     u32                     pm_table_version;
@@ -100,15 +98,12 @@ static struct ryzen_smu_data {
     .pm_table             = NULL,
     .pm_table_version     = 0,
     .pm_table_read_size   = PM_TABLE_MAX_SIZE,
-    .pm_table_file        = false,
 };
 
 /* SMU Command Parameters. */
 uint smu_timeout_attempts = 8192;
 
-static int raw_access_check(void) {
-    if (!capable(CAP_SYS_RAWIO))
-        return -EPERM;
+static int lockdown_check(void) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
     return security_locked_down(LOCKDOWN_PCI_ACCESS);
 #else
@@ -116,13 +111,23 @@ static int raw_access_check(void) {
 #endif
 }
 
+static int raw_access_check(void) {
+    if (!capable(CAP_SYS_RAWIO))
+        return -EPERM;
+    return lockdown_check();
+}
+
 /* Serialize transactions with device removal. */
 static DEFINE_MUTEX(transaction_mutex);
 static unsigned long transaction_generation;
 static bool transaction_ready;
 
+/* Serialize legacy multi-file sysfs mailbox state (smu_args + smu_rsp). */
+static DEFINE_MUTEX(sysfs_cmd_mutex);
+
 static int transaction_open(struct inode *inode, struct file *file) {
     int ret = 0;
+
     mutex_lock(&transaction_mutex);
     if (transaction_ready)
         file->private_data = (void *)transaction_generation;
@@ -132,21 +137,143 @@ static int transaction_open(struct inode *inode, struct file *file) {
     return ret;
 }
 
+/* Allowlist of verified, strictly read-only SMU getter opcodes per codename
+ * permitted on an O_RDONLY /dev/ryzen_smu descriptor without CAP_SYS_ADMIN.
+ * SMN reads/writes, HSMP, unknown codenames, and every mutating opcode are denied. */
+static bool smu_is_readonly_transaction(enum smu_processor_codename codename,
+                                        const struct ryzen_smu_transaction *tx) {
+    u32 op = tx->selector;
+
+    if (codename <= CODENAME_UNDEFINED || codename >= CODENAME_COUNT)
+        return false;
+
+    if (tx->kind == RYZEN_SMU_RSMU) {
+        if (op == 0x01 || op == 0x02) /* TestMessage, GetSmuVersion */
+            return true;
+        switch (codename) {
+        case CODENAME_GRANITERIDGE:
+            if (op == 0x84) /* GetCurveShaperMargin (Zen 5 desktop only) */
+                return true;
+            fallthrough;
+        case CODENAME_RAPHAEL:
+        case CODENAME_STORMPEAK:
+            return op == 0xD5 || op == 0xD7 || op == 0x6D || op == 0x6E ||
+                   op == 0x6F || op == 0x35 || op == 0xDD || op == 0x5C ||
+                   op == 0xD9 || op == 0xDA || op == 0xDB || op == 0xDC;
+        case CODENAME_SHIMADAPEAK:
+            return op == 0xA3 || op == 0x6D || op == 0x6F || op == 0xA6 ||
+                   op == 0x5C;
+        case CODENAME_VERMEER:
+        case CODENAME_CHAGALL:
+            return op == 0x7C || op == 0x6C || op == 0x6E || op == 0x6F;
+        case CODENAME_MATISSE:
+        case CODENAME_CASTLEPEAK:
+            return op == 0x6C || op == 0x6E || op == 0x6F;
+        case CODENAME_SUMMITRIDGE:
+        case CODENAME_THREADRIPPER:
+            return op == 0x5F;
+        case CODENAME_PINNACLERIDGE:
+            return op == 0x6F;
+        case CODENAME_COLFAX:
+            return op == 0x70;
+        case CODENAME_RAVENRIDGE:
+        case CODENAME_RAVENRIDGE2:
+        case CODENAME_DALI:
+            return op == 0x62 || op == 0x4C;
+        case CODENAME_PICASSO:
+            return op == 0x62 || op == 0x87 || op == 0x86 ||
+                   (op >= 0x7F && op <= 0x84);
+        case CODENAME_RENOIR:
+        case CODENAME_LUCIENNE:
+        case CODENAME_VANGOGH:
+            return op == 0x0F || op == 0x42 || op == 0x82 ||
+                   (op >= 0x11 && op <= 0x16);
+        case CODENAME_CEZANNE:
+            return op == 0xC3 || op == 0xC6 || op == 0x0F || op == 0x42 ||
+                   op == 0x82 || (op >= 0x11 && op <= 0x16);
+        case CODENAME_PHOENIX:
+        case CODENAME_HAWKPOINT:
+            return op == 0xE1 || op == 0x20 || op == 0x0F || op == 0x42 ||
+                   op == 0x82 || op == 0xDB || op == 0xC4 || op == 0x0B ||
+                   (op >= 0x11 && op <= 0x16);
+        case CODENAME_REMBRANDT:
+            return op == 0x2F || op == 0x30 || op == 0x0F || op == 0x42 ||
+                   op == 0x82 || op == 0xDB || op == 0xC4 || op == 0x0B ||
+                   (op >= 0x11 && op <= 0x16);
+        case CODENAME_STRIXPOINT:
+        case CODENAME_STRIXHALO:
+            return op == 0x20 || op == 0x0F || op == 0x42 || op == 0x82 ||
+                   op == 0xDB || op == 0xC4 || op == 0x0B ||
+                   (op >= 0x11 && op <= 0x16);
+        case CODENAME_CYANSKILLFISH:
+            return op == 0x36 || op == 0x37 || op == 0x3B || op == 0x40 ||
+                   op == 0x42 || op == 0x43 || op == 0x7F || op == 0x80 ||
+                   op == 0x8D;
+        default:
+            return false;
+        }
+    }
+
+    if (tx->kind == RYZEN_SMU_MP1) {
+        if (codename == CODENAME_SHIMADAPEAK ||
+            codename == CODENAME_CYANSKILLFISH)
+            return false;
+        if (op == 0x01 || op == 0x02) /* TestMessage, GetSmuVersion */
+            return true;
+        switch (codename) {
+        case CODENAME_GRANITERIDGE:
+        case CODENAME_RAPHAEL:
+        case CODENAME_STORMPEAK:
+        case CODENAME_VERMEER:
+        case CODENAME_CHAGALL:
+        case CODENAME_MATISSE:
+        case CODENAME_CASTLEPEAK:
+            return op == 0x23; /* GetSustainedPowerAndThmLimit */
+        case CODENAME_RAVENRIDGE:
+        case CODENAME_RAVENRIDGE2:
+        case CODENAME_DALI:
+        case CODENAME_PICASSO:
+            return op == 0x43;
+        case CODENAME_RENOIR:
+        case CODENAME_LUCIENNE:
+        case CODENAME_CEZANNE:
+            return op == 0x5B;
+        case CODENAME_VANGOGH:
+            return op == 0x54;
+        case CODENAME_PHOENIX:
+        case CODENAME_HAWKPOINT:
+        case CODENAME_REMBRANDT:
+        case CODENAME_STRIXPOINT:
+        case CODENAME_STRIXHALO:
+            return op == 0x5F;
+        default:
+            return false;
+        }
+    }
+
+    return false;
+}
+
 static long transaction_ioctl(struct file *file, unsigned int command, unsigned long arg) {
     struct ryzen_smu_transaction tx;
     smu_req_args_t args;
     void __user *user = (void __user *)arg;
+    bool privileged;
     int ret = 0;
 
     if (command != RYZEN_SMU_TRANSACTION)
         return -ENOTTY;
-    if (!(file->f_mode & FMODE_WRITE))
+    privileged = (file->f_mode & FMODE_WRITE) && capable(CAP_SYS_ADMIN);
+    if (!privileged && !(file->f_mode & FMODE_READ))
         return -EBADF;
-    ret = raw_access_check();
+    /* Unprivileged callers are limited to the read-only getter allowlist but still honour lockdown. */
+    ret = privileged ? raw_access_check() : lockdown_check();
     if (ret)
         return ret;
     if (copy_from_user(&tx, user, sizeof(tx)))
         return -EFAULT;
+    if (!privileged && !smu_is_readonly_transaction(smu_get_codename(), &tx))
+        return -EPERM;
     smu_lock_hardware();
     mutex_lock(&transaction_mutex);
     if (!transaction_ready || (unsigned long)file->private_data != transaction_generation) {
@@ -199,12 +326,8 @@ static struct miscdevice transaction_device = {
     .minor = MISC_DYNAMIC_MINOR,
     .name = "ryzen_smu",
     .fops = &transaction_fops,
-    .mode = 0600,
+    .mode = 0644,
 };
-
-static ssize_t attr_store_null(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
-    return 0;
-}
 
 static ssize_t drv_version_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
     return sprintf(buff, "%s\n", THIS_MODULE->version);
@@ -296,7 +419,6 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
     if (count > size - off)
         count = size - off;
 
-    /* A binary sysfs attribute leaves kernfs's per-open private slot available. */
     reader_generation = (unsigned long)of->priv;
     /* A read that does not continue a pass of this file starts one, wherever it begins, so a
      * nonzero first offset can't be served from a snapshot nobody refreshed. */
@@ -568,13 +690,12 @@ out:
     return ret;
 }
 
-__RO_ATTR (drv_version);
-__RO_ATTR (version);
-__RO_ATTR (mp1_if_version);
-__RO_ATTR (codename);
-
-__RO_ATTR (pm_table_size);
-__RO_ATTR (pm_table_version);
+__RO_ATTR(drv_version);
+__RO_ATTR(version);
+__RO_ATTR(mp1_if_version);
+__RO_ATTR(codename);
+__RO_ATTR(pm_table_size);
+__RO_ATTR(pm_table_version);
 
 __RAW_ATTR (rsmu_cmd, legacy_command_show);
 __RAW_ATTR (mp1_smu_cmd, legacy_command_show);
@@ -582,33 +703,34 @@ __RAW_ATTR (hsmp_smu_cmd, legacy_command_show);
 __RAW_ATTR (smu_args, smu_args_show);
 __RAW_ATTR (smn, smn_show);
 
-static struct attribute *drv_attrs[MAX_ATTRS_LEN] = {
+static struct attribute *drv_attrs[] = {
     &dev_attr_drv_version.attr,
     &dev_attr_version.attr,
     &dev_attr_mp1_if_version.attr,
     &dev_attr_codename.attr,
-
     &dev_attr_smu_args.attr,
     &dev_attr_mp1_smu_cmd.attr,
     &dev_attr_hsmp_smu_cmd.attr,
-
     &dev_attr_smn.attr,
-
-    // -- NOTE: Do not edit below here. --
-
-    // RSMU Optional Pointer
-    NULL,
-
-    // PM Table Optional Pointers (size, version; the table itself is a binary attribute)
-    NULL,
-    NULL,
-
-    // Termination Pointer
+    &dev_attr_rsmu_cmd.attr,
+    &dev_attr_pm_table_size.attr,
+    &dev_attr_pm_table_version.attr,
     NULL,
 };
 
+static umode_t drv_attr_is_visible(struct kobject *kobj, struct attribute *attr, int index) {
+    if (attr == &dev_attr_rsmu_cmd.attr)
+        return g_driver.rsmu_available ? attr->mode : 0;
+    if (attr == &dev_attr_pm_table_size.attr)
+        return g_driver.pm_table_file ? attr->mode : 0;
+    if (attr == &dev_attr_pm_table_version.attr)
+        return (g_driver.pm_table_file && g_driver.pm_table_version) ? attr->mode : 0;
+    return attr->mode;
+}
+
 static struct attribute_group drv_attr_group = {
     .attrs = drv_attrs,
+    .is_visible = drv_attr_is_visible,
 };
 
 /* Forget the PM table's per-device state so a rebind or a later probe starts clean. */
@@ -629,19 +751,20 @@ static int ryzen_smu_get_version(enum smu_mailbox mb, int show) {
     ver = smu_get_version(g_driver.device, mb);
     if ((ver >= 0xF0 && ver <= 0xFF) || ver == 0xFFFFFFFF) {
         pr_err("Failed to query the %sSMU version: %d",
-            mb == MAILBOX_TYPE_RSMU ? "R" : "MP1 ", ver);
+               mb == MAILBOX_TYPE_RSMU ? "R" : "MP1 ", ver);
         return -EINVAL;
     }
 
-    // In case this just tests for mailbox functionality, we don't need to output anything.
     if (show) {
         if (ver <= 0x0F)
             sprintf(g_driver.smu_version, "%d", ver);
         else if (ver & 0xFF000000)
             sprintf(g_driver.smu_version, "%d.%d.%d.%d",
-                (ver >> 24) & 0xff, (ver >> 16) & 0xff, (ver >> 8) & 0xff, ver & 0xff);
+                    (ver >> 24) & 0xff, (ver >> 16) & 0xff,
+                    (ver >> 8) & 0xff, ver & 0xff);
         else
-            sprintf(g_driver.smu_version, "%d.%d.%d", (ver >> 16) & 0xff, (ver >> 8) & 0xff, ver & 0xff);
+            sprintf(g_driver.smu_version, "%d.%d.%d",
+                    (ver >> 16) & 0xff, (ver >> 8) & 0xff, ver & 0xff);
 
         pr_info("SMU v%s", g_driver.smu_version);
     }
@@ -653,30 +776,24 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
     enum smu_return_val ret;
     int err;
 
-    // Singleton driver: the first root complex to claim the state owns it. Parts
-    // with several matching root complexes probe more than once, concurrently
-    // under asynchronous probing, so the claim is an atomic compare-and-swap. A
-    // later probe returns -ENODEV (which the driver core logs at debug level
-    // only) and must neither overwrite the first device's pointer nor tear its
-    // state down when its own kobject creation fails on the duplicate name.
+    /* Singleton driver: first root complex to claim state owns it. */
     if (cmpxchg(&g_driver.device, NULL, dev) != NULL)
         return -ENODEV;
 
-    // The optional attribute slots are filled only by the probe that creates the files.
-    drv_attrs[MAX_ATTRS_LEN - 4] = NULL;
-    drv_attrs[MAX_ATTRS_LEN - 3] = NULL;
-    drv_attrs[MAX_ATTRS_LEN - 2] = NULL;
+    g_driver.rsmu_available = false;
+    g_driver.pm_table_file = false;
+    g_driver.pm_table_version = 0;
+    g_driver.pm_table_read_size = PM_TABLE_MAX_SIZE;
+    dev_battr_pm_table.size = 0;
 
     pr_info("loading version: %s", THIS_MODULE->version);
 
-    // Detect processor class & figure out MP1/RSMU support.
     if (smu_init(g_driver.device) != 0) {
         pr_err("Failed to initialize the SMU for use");
         g_driver.device = NULL;
         return -ENODEV;
     }
 
-    // Check if MP1 is working as we guarantee this support, where the mailbox is known.
     if (smu_mp1_available()) {
         if (ryzen_smu_get_version(MAILBOX_TYPE_MP1, 1) != 0) {
             pr_err("Failed to obtain the SMU version");
@@ -684,70 +801,47 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
             g_driver.device = NULL;
             return -EINVAL;
         }
-    }
-    else
+    } else {
         pr_info("MP1 mailbox unknown on this platform, disabled");
-
-    // Check if RSMU is valid to determine if to skip PM table setup. Without
-    // MP1 the RSMU version is the only one there is, so it is shown.
-    if (ryzen_smu_get_version(MAILBOX_TYPE_RSMU, !smu_mp1_available()) == 0) {
-        // We do something absolutely stupid here and use relative offsets to overwrite offsets
-        //  in the drv_attrs[] array.
-        //
-        // This shouldn't *typically* cause errors unless the array structure is messed with.
-        // So, we left a warning above to not touch it.
-        drv_attrs[MAX_ATTRS_LEN - 4] = &dev_attr_rsmu_cmd.attr;
     }
-    else {
+
+    if (ryzen_smu_get_version(MAILBOX_TYPE_RSMU, !smu_mp1_available()) == 0) {
+        g_driver.rsmu_available = true;
+    } else {
         pr_info("RSMU Mailbox: Disabled or not responding to commands.");
         goto _CONTINUE_SETUP;
     }
 
-    // Probe PM table support cleanly in base-first order:
-    // Query version (if supported) first, then let smu_read_pm_table() fetch the DRAM
-    // base address and perform a single TransferTableSmu2Dram. Issuing an extra
-    // transfer before the DRAM base query triggers 0xFD (CmdRejectedPrereq) on Zen 5
-    // (Granite Ridge, Shimada Peak) either due to base-first ordering or transfer cooldown.
+    /* Probe PM table support cleanly in base-first order. */
     ret = smu_get_pm_table_version(g_driver.device, &g_driver.pm_table_version);
     if (ret == SMU_Return_OK || ret == SMU_Return_Unsupported) {
         g_driver.pm_table = kzalloc(PM_TABLE_MAX_SIZE, GFP_KERNEL);
-        if (g_driver.pm_table == NULL) {
-            pr_err("Unable to allocate kernel buffer for PM table mapping -- disabling PM table "
-                "feature");
+        if (!g_driver.pm_table) {
+            pr_err("Unable to allocate kernel buffer for PM table mapping -- disabling PM table feature");
             goto _CONTINUE_SETUP;
         }
 
-        // Perform an initial fill of the data (queries DRAM base + single transfer).
         pr_debug("Probing the PM table for state changes");
         smu_lock_hardware();
         ret = smu_read_pm_table(dev, g_driver.pm_table, &g_driver.pm_table_read_size);
         smu_unlock_hardware();
         if (ret == SMU_Return_OK) {
             pr_debug("Probe succeeded: read %zu bytes", g_driver.pm_table_read_size);
-
-            // A non-zero size publishes the binary pm_table attribute below; the size and
-            // version attributes follow it only if that file was created.
             dev_battr_pm_table.size = g_driver.pm_table_read_size;
-        }
-        else if (ret == SMU_Return_Unsupported) {
-            pr_debug("Notice: PM tables are not supported for the current platform (%d)", ret);
+        } else {
+            if (ret == SMU_Return_Unsupported)
+                pr_debug("Notice: PM tables are not supported for the current platform (%d)", ret);
+            else
+                pr_err("Failed to probe the PM table -- disabling feature (%d)", ret);
             kfree(g_driver.pm_table);
             g_driver.pm_table = NULL;
             g_driver.pm_table_version = 0;
         }
-        else {
-            pr_err("Failed to probe the PM table -- disabling feature (%d)", ret);
-            kfree(g_driver.pm_table);
-            g_driver.pm_table = NULL;
-            g_driver.pm_table_version = 0;
-        }
-    }
-    else {
+    } else {
         pr_debug("Notice: PM tables are not supported for the current platform (%d)", ret);
     }
 
 _CONTINUE_SETUP:
-    // Allocate the sysfs attr group with the parameters for use
     g_driver.drv_kobj = kobject_create_and_add("ryzen_smu_drv", kernel_kobj);
     if (!g_driver.drv_kobj) {
         pr_err("Unable to create sysfs interface");
@@ -755,17 +849,13 @@ _CONTINUE_SETUP:
         goto FAIL;
     }
 
-    // The table file first: its size and version attributes are only offered when it exists.
+    /* Create pm_table bin_attribute first so drv_attr_is_visible() sees pm_table_file. */
     if (dev_battr_pm_table.size) {
         if (sysfs_create_bin_file(g_driver.drv_kobj, &dev_battr_pm_table)) {
             pr_err("Unable to create the pm_table attribute -- disabling feature");
             dev_battr_pm_table.size = 0;
-        }
-        else {
+        } else {
             g_driver.pm_table_file = true;
-            drv_attrs[MAX_ATTRS_LEN - 3] = &dev_attr_pm_table_size.attr;
-            if (g_driver.pm_table_version)
-                drv_attrs[MAX_ATTRS_LEN - 2] = &dev_attr_pm_table_version.attr;
         }
     }
 
@@ -837,9 +927,6 @@ static void ryzen_smu_remove(struct pci_dev *dev) {
         g_driver.drv_kobj = NULL;
     }
 
-    drv_attrs[MAX_ATTRS_LEN - 4] = NULL;
-    drv_attrs[MAX_ATTRS_LEN - 3] = NULL;
-    drv_attrs[MAX_ATTRS_LEN - 2] = NULL;
     reset_pm_state();
 
     smu_cleanup();
@@ -868,6 +955,7 @@ static struct pci_device_id ryzen_smu_id_table[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_M10H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_M30H_ROOT) },
+    { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_M47H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_M60H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_1AH_M00H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_1AH_M20H_ROOT) },
@@ -914,6 +1002,7 @@ module_exit(ryzen_smu_driver_exit);
 static int set_timeout_attempts(const char *value, const struct kernel_param *param) {
     unsigned int attempts;
     int err = kstrtouint(value, 0, &attempts);
+
     if (err)
         return err;
     WRITE_ONCE(*(unsigned int *)param->arg, clamp(attempts, (unsigned int)SMU_RETRIES_MIN,
@@ -925,5 +1014,6 @@ static const struct kernel_param_ops timeout_ops = {
     .set = set_timeout_attempts,
     .get = param_get_uint,
 };
-module_param_cb(smu_timeout_attempts, &timeout_ops, &smu_timeout_attempts, 0644);
+
+module_param_cb(smu_timeout_attempts, &timeout_ops, &smu_timeout_attempts, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
 MODULE_PARM_DESC(smu_timeout_attempts, "When executing an SMU command, the driver will retry this many times before considering a command to have timed out. Default: 8192");

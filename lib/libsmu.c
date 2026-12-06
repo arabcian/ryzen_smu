@@ -100,7 +100,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj, int directory) {
     if (sscanf(rd_buf, "%u.%u.%u%n", &ver_maj, &ver_min, &ver_rev, &version_end) != 3 ||
         strcmp(rd_buf + version_end, "\n") != 0 ||
         ver_maj != 0 || ver_rev > 255 ||
-        (ver_min != 2 && ver_min != 3 && !(ver_min == 1 && ver_rev == 7)))
+        ((ver_min < 2 || ver_min > 4) && !(ver_min == 1 && ver_rev == 7)))
         return SMU_Return_DriverVersion;
 
     obj->driver_version = ver_maj << 16 | ver_min << 8 | ver_rev;
@@ -231,6 +231,8 @@ smu_return_val smu_init(smu_obj_t* obj) {
         return SMU_Return_DriverNotPresent;
 
     obj->fd_transaction = open(TRANSACTION_PATH, O_RDWR | O_CLOEXEC);
+    if (obj->fd_transaction < 0 && (errno == EACCES || errno == EPERM))
+        obj->fd_transaction = open(TRANSACTION_PATH, O_RDONLY | O_CLOEXEC);
     if (obj->fd_transaction < 0 && errno != ENOENT)
         goto failed;
     ret = smu_init_parse(obj, directory);
@@ -583,6 +585,8 @@ const char* smu_codename_to_str(smu_obj_t* obj) {
             return "Chagall";
         case CODENAME_SHIMADAPEAK:
             return "Shimada Peak";
+        case CODENAME_CYANSKILLFISH:
+            return "Cyan Skillfish";
         default:
             return "Undefined";
     }

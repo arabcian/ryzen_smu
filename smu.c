@@ -417,6 +417,9 @@ int smu_resolve_cpu_class(struct pci_dev *dev) {
     case 0x31:
       g_smu.codename = CODENAME_CASTLEPEAK;
       break;
+    case 0x47: // Cyan Skillfish / Oberon (e.g. AMD BC-250)
+      g_smu.codename = CODENAME_CYANSKILLFISH;
+      break;
     case 0x60:
       g_smu.codename = CODENAME_RENOIR;
       break;
@@ -558,6 +561,7 @@ int smu_init(struct pci_dev *dev) {
   case CODENAME_RAVENRIDGE:
   case CODENAME_RAVENRIDGE2:
   case CODENAME_DALI:
+  case CODENAME_CYANSKILLFISH:
   case CODENAME_REMBRANDT:
   case CODENAME_PHOENIX:
   case CODENAME_STRIXPOINT:
@@ -621,6 +625,7 @@ LOG_RSMU:
   case CODENAME_HAWKPOINT:
   case CODENAME_STRIXHALO:
   case CODENAME_SHIMADAPEAK: // HSMP address unpublished for this part
+  case CODENAME_CYANSKILLFISH:
     goto MP1_DETECT;
   default:
     pr_err("Unknown processor codename: %d", g_smu.codename);
@@ -697,6 +702,10 @@ MP1_DETECT:
     // stays IF_VERSION_COUNT ("none").
     g_smu.mp1_if_ver = IF_VERSION_COUNT;
     break;
+  case CODENAME_CYANSKILLFISH:
+    // RSMU only: no MP1 or HSMP mailbox is known for this part.
+    g_smu.mp1_if_ver = IF_VERSION_COUNT;
+    break;
   default:
     pr_err("Unknown processor codename: %d", g_smu.codename);
     return -ENODEV;
@@ -767,6 +776,8 @@ const char *getCodeName(enum smu_processor_codename codename) {
     return "Strix Halo";
   case CODENAME_SHIMADAPEAK:
     return "Shimada Peak";
+  case CODENAME_CYANSKILLFISH:
+    return "Cyan Skillfish";
   default:
     return "Undefined";
   }

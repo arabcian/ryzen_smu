@@ -11,6 +11,12 @@ esac
 VER="@VERSION@"
 KERNEL="$(uname -r)"
 pending=/run/ryzen-smu-dkms.reload
+upgrading=/run/ryzen-smu-dkms.upgrade
+# RPM runs the old %preun after this; record which version replaces it, even if the build fails.
+case "${1:-}" in
+    ""|*[!0-9]*|0|1) ;;
+    *) (umask 077; printf '%s\n' "${VER}" > "$upgrading") 2>/dev/null || : ;;
+esac
 # Sysfs creates a directory for each load. Only retry unloading the same instance.
 module_instance() { stat -Lc '%d:%i' /sys/module/ryzen_smu 2>/dev/null; }
 running="$(module_instance)" || running=
@@ -24,15 +30,26 @@ if dkms status -m ryzen_smu -v "${VER}" -k "${KERNEL}" 2>/dev/null | grep -Eq ':
         reload=yes
     fi
 else
-    if ! dkms status -m ryzen_smu -v "${VER}" 2>/dev/null | grep -q ryzen_smu &&
-       ! dkms add -m ryzen_smu -v "${VER}"; then
-        echo "ryzen-smu-dkms: could not register ryzen_smu/${VER}; skipping activation." >&2
+    # As dh_dkms (dkms_common.postinst) does: skip the build without kernel headers, but fail
+    # with dkms's own exit status when registering, building, or installing fails.
+    status=0
+    if ! dkms status -m ryzen_smu -v "${VER}" 2>/dev/null | grep -q ryzen_smu; then
+        dkms add -m ryzen_smu -v "${VER}" || status=$?
+        if [ "$status" -ne 0 ]; then
+            echo "ryzen-smu-dkms: could not register ryzen_smu/${VER}." >&2
+            exit "$status"
+        fi
+    fi
+    if [ ! -e "/lib/modules/${KERNEL}/build/include" ]; then
+        echo "ryzen-smu-dkms: kernel headers for ${KERNEL} are not installed; skipping the build. Install them and run 'dkms autoinstall'." >&2
         exit 0
     fi
-    if ! dkms build -m ryzen_smu -v "${VER}" -k "${KERNEL}" ||
-       ! dkms install -m ryzen_smu -v "${VER}" -k "${KERNEL}" --force; then
-        echo "ryzen-smu-dkms: DKMS build or install failed for ${KERNEL}; skipping activation. Check kernel headers and dkms status." >&2
-        exit 0
+    dkms build -m ryzen_smu -v "${VER}" -k "${KERNEL}" &&
+        dkms install -m ryzen_smu -v "${VER}" -k "${KERNEL}" --force || status=$?
+    # Exit with the status dkms used, e.g. 10 for a failed module build, as dkms_common.postinst does.
+    if [ "$status" -ne 0 ]; then
+        echo "ryzen-smu-dkms: DKMS build or install failed for ${KERNEL}." >&2
+        exit "$status"
     fi
 fi
 

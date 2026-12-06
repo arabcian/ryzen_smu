@@ -11,6 +11,7 @@
 #include "ryzen_smu_ioctl.h"
 
 typedef uint8_t u8;
+typedef uint16_t umode_t;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t s64;
@@ -23,17 +24,23 @@ struct pid { unsigned int refs; bool exited; };
 #define kzalloc(size, flags) calloc(1, size)
 #define kfree free
 struct kobject;
-struct kobj_attribute;
+struct attribute { umode_t mode; };
+struct kobj_attribute { struct attribute attr; };
 struct file { unsigned int f_mode; void *private_data; };
 struct kernel_param { void *arg; };
 #include "smu.h"
 
 #define __iomem
 #define __user
+#define FMODE_READ 1
 #define FMODE_WRITE 2
 #define KERNEL_VERSION(a, b, c) (((a) << 16) | ((b) << 8) | (c))
 #define LINUX_VERSION_CODE KERNEL_VERSION(6, 12, 0)
 #define CAP_SYS_RAWIO 17
+#define CAP_SYS_ADMIN 21
+#ifndef fallthrough
+#define fallthrough do {} while (0)
+#endif
 #define LOCKDOWN_PCI_ACCESS 1
 #define pr_debug(...)
 #define pr_info(...)
@@ -68,7 +75,7 @@ static u32 fail_write_address;
 static bool hold_response;
 static u32 response = SMU_Return_OK;
 static bool check_smn_lock;
-static bool rawio = true, lockdown;
+static bool rawio = true, lockdown, is_admin = true;
 static unsigned int pci_accesses;
 static struct pid first_process, second_process;
 static _Thread_local struct pid *current;
@@ -86,8 +93,8 @@ static struct {
 } g_driver;
 
 static bool capable(int capability) {
-    assert(capability == CAP_SYS_RAWIO);
-    return rawio;
+    assert(capability == CAP_SYS_RAWIO || capability == CAP_SYS_ADMIN);
+    return capability == CAP_SYS_ADMIN ? is_admin : rawio;
 }
 
 static int security_locked_down(int reason) {
@@ -148,21 +155,25 @@ int smu_smn_rw_address(struct pci_dev *dev, u32 addr, u32 *value, int write) {
     return 0;
 }
 
-u64 smu_get_dram_base_address(struct pci_dev *dev) { return 0x1000; }
+u64 smu_get_dram_base_address(struct pci_dev *dev) { (void)dev; return 0x1000; }
 enum smu_return_val smu_get_pm_table_version(struct pci_dev *dev, u32 *out) {
+    (void)dev;
     *out = 0x240903;
     return SMU_Return_OK;
 }
 enum smu_return_val smu_transfer_table_to_dram(struct pci_dev *dev) {
+    (void)dev;
     transfers++;
     return transfer_status;
 }
 enum smu_return_val smu_transfer_2nd_table_to_dram(struct pci_dev *dev) {
+    (void)dev;
     secondary_transfers++;
     return fail_secondary ? SMU_Return_Failed : SMU_Return_OK;
 }
 
 #include "driver_control.inc"
+enum smu_processor_codename smu_get_codename(void) { return g_smu.codename; }
 
 static unsigned int pm_retry_sleep_ms;
 
@@ -264,6 +275,12 @@ int main(void) {
     transfer_status = SMU_Return_Failed;
     assert(read_pm_table(table, &len) == SMU_Return_Failed);
     assert(transfers == 1 && len == 0x518);
+    /* Undersized buffer returns SMU_Return_InsufficientSize with valid cached pm_table_version. */
+    {
+        size_t small_len = 16;
+        assert(smu_read_pm_table(NULL, table, &small_len) == SMU_Return_InsufficientSize);
+        assert(small_len == 0x518);
+    }
     transfer_status = SMU_Return_OK;
     assert(read_pm_table(table, &len) == SMU_Return_Failed && transfers == 1);
     jiffies += 250;
@@ -444,4 +461,81 @@ int main(void) {
     assert(set_timeout_attempts("99999", &param) == 0 && smu_timeout_attempts == SMU_RETRIES_MAX);
     assert(set_timeout_attempts("bad", &param) == -EINVAL);
     assert(smu_timeout_attempts == SMU_RETRIES_MAX);
+
+    /* Unprivileged O_RDONLY ioctl allows only verified per-codename getters. */
+    {
+        struct file ro_file = { FMODE_READ, (void *)transaction_generation };
+        struct file rw_file = { FMODE_READ | FMODE_WRITE, (void *)transaction_generation };
+        struct ryzen_smu_transaction tx;
+
+        is_admin = false;
+        g_smu.addr_rsmu_mb_rsp = g_smu.addr_mp1_mb_rsp;
+        g_smu.addr_rsmu_mb_cmd = g_smu.addr_mp1_mb_cmd;
+        g_smu.addr_rsmu_mb_args = g_smu.addr_mp1_mb_args;
+
+        g_smu.codename = CODENAME_GRANITERIDGE;
+        for (size_t i = 0; i < 6; i++) {
+            static const u32 ops[] = { 0x01, 0xD5, 0xD7, 0x84, 0x6D, 0x6E };
+            tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = ops[i] };
+            assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+            assert(tx.status == SMU_Return_OK);
+        }
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x23 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+
+        for (size_t i = 0; i < 4; i++) {
+            static const u32 writes[] = { 0x06, 0x07, 0x56, 0xA6 };
+            tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = writes[i] };
+            assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+            assert(transaction_ioctl(&rw_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        }
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x03B10570 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_WRITE, .selector = 0x03B10570 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_HSMP, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        /* Cross-generation isolation */
+        g_smu.codename = CODENAME_RAPHAEL;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x84 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        g_smu.codename = CODENAME_SHIMADAPEAK;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0xA6 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        /* Cyan Skillfish (BC-250): verified read-only Queue 3 getters allowed unprivileged */
+        g_smu.codename = CODENAME_CYANSKILLFISH;
+        for (size_t i = 0; i < 11; i++) {
+            static const u32 ops[] = {
+                0x01, 0x02, 0x36, 0x37, 0x3B, 0x40, 0x42, 0x43, 0x7F, 0x80, 0x8D,
+            };
+            tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = ops[i] };
+            assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+            assert(tx.status == SMU_Return_OK);
+        }
+        for (size_t i = 0; i < 5; i++) {
+            static const u32 denied[] = { 0x50, 0x77, 0x8B, 0x8F, 0x98 };
+            tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = denied[i] };
+            assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+            assert(transaction_ioctl(&rw_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        }
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        /* Mailbox isolation on Phoenix */
+        g_smu.codename = CODENAME_PHOENIX;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x14 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_MP1, .selector = 0x14 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+
+        /* Unknown codename denied */
+        g_smu.codename = CODENAME_UNDEFINED;
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_RSMU, .selector = 0x01 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+    }
 }

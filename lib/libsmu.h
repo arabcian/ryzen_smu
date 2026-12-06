@@ -23,8 +23,8 @@
 #include <string.h>
 #include <pthread.h>
 
-/* Current driver version. libsmu supports the 0.1.7, 0.2.x, and 0.3.x ABIs. */
-#define LIBSMU_SUPPORTED_DRIVER_VERSION                    "0.3.0"
+/* Current driver version. libsmu supports the 0.1.7 and 0.2.x-0.4.x ABIs. */
+#define LIBSMU_SUPPORTED_DRIVER_VERSION                    "0.4.0"
 
 /**
  * SMU Mailbox Target
@@ -102,6 +102,7 @@ typedef enum {
     CODENAME_STORMPEAK,
     CODENAME_STRIXHALO,
     CODENAME_SHIMADAPEAK,
+    CODENAME_CYANSKILLFISH,
     CODENAME_COUNT
 } smu_processor_codename;
 

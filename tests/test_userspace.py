@@ -65,10 +65,10 @@ class UserspaceTests(unittest.TestCase):
             line for line in (ROOT / "lib/libsmu.h").read_text().splitlines()
             if line.startswith("#define LIBSMU_SUPPORTED_DRIVER_VERSION")
         ))
-        for version in ("0.1.7\n", "0.2.0\n", "0.2.2\n", "0.3.0\n"):
+        for version in ("0.1.7\n", "0.2.0\n", "0.2.2\n", "0.3.0\n", "0.3.5\n", "0.4.0\n"):
             with self.subTest(version=version):
                 self.lib_case("version", version)
-        self.lib_case("unsupported", "0.4.0\n")
+        self.lib_case("unsupported", "0.5.0\n")
         self.lib_case("malformed", "0.3.0x\n")
 
     def test_partial_initialization_closes_descriptors(self):
@@ -139,7 +139,9 @@ class UserspaceTests(unittest.TestCase):
             (smu, "static void pm_transfer_failed("),
             (smu, "u32 smu_update_pmtable_size("),
             (smu, "enum smu_return_val smu_read_pm_table("),
+            (drv, "static int lockdown_check("),
             (drv, "static int raw_access_check("),
+            (drv, "static bool smu_is_readonly_transaction("),
             (drv, "static long transaction_ioctl("),
             (drv, "static ssize_t legacy_command_show("),
             (drv, "static ssize_t legacy_command_store("),
@@ -181,9 +183,15 @@ esac
 """)
             fake.chmod(0o700)
             env = dict(os.environ, PATH=f"{path}:/usr/bin:/bin", FIXTURE=temp)
-            command = ["make", "dkms-install", "TARGET=test", f"DKMS_ROOT_PATH={path}/source"]
+            command = ["make", "dkms-install", "TARGET=test", "VERSION=0.2.2", f"DKMS_ROOT_PATH={path}/source"]
+            preview = subprocess.run(["make", "-n", *command[1:]], cwd=ROOT, env=env, capture_output=True, check=False)
+            self.assertFalse((path / "calls").exists(), "dry run invoked DKMS")
+            self.assertFalse((path / "source").exists(), "dry run staged sources")
+            self.assertEqual(preview.returncode, 0)
+            self.assertIn(b"dkms install", preview.stdout)
             first = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, check=False)
             self.assertNotEqual(first.returncode, 0)
+            self.assertEqual((path / "source/VERSION").read_text().strip(), "0.2.2")
             for _ in range(2):
                 subprocess.run(command, cwd=ROOT, env=env, capture_output=True, check=True)
             calls = (path / "calls").read_text().splitlines()
