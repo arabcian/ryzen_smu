@@ -41,6 +41,7 @@ static bool capable(int cap) { (void)cap; return is_admin; }
 #define pr_warn_ratelimited(...)
 #define udelay(n) ((void)(n))
 #define msleep(n) ((void)(n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define mutex_lock pthread_mutex_lock
 #define mutex_unlock pthread_mutex_unlock
 #define READ_ONCE(v) (v)
@@ -58,6 +59,8 @@ static unsigned char dram[PM_TABLE_MAX_SIZE];
 static unsigned int transfers, secondary_transfers;
 static bool fail_secondary;
 static enum smu_return_val transfer_status = SMU_Return_OK;
+static const enum smu_return_val *transfer_seq;
+static size_t transfer_seq_len, transfer_seq_idx;
 static bool fail_pci;
 static u32 registers[16];
 unsigned int smu_timeout_attempts = 8;
@@ -115,6 +118,8 @@ enum smu_return_val smu_get_pm_table_version(struct pci_dev *dev, u32 *out) {
 enum smu_return_val smu_transfer_table_to_dram(struct pci_dev *dev) {
     (void)dev;
     transfers++;
+    if (transfer_seq && transfer_seq_idx < transfer_seq_len)
+        return transfer_seq[transfer_seq_idx++];
     return transfer_status;
 }
 enum smu_return_val smu_transfer_2nd_table_to_dram(struct pci_dev *dev) {
@@ -214,6 +219,33 @@ int main(void) {
     assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_Failed);
     fail_secondary = false;
     assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK && secondary_transfers == 2);
+
+    /* Transient busy (0xFC), timeout (0xFB), and prereq (0xFD) responses retry and recover. */
+    {
+        static const enum smu_return_val recover_seq[] = {
+            SMU_Return_CmdRejectedBusy,
+            SMU_Return_CommandTimeout,
+            SMU_Return_CmdRejectedPrereq,
+            SMU_Return_OK,
+        };
+        unsigned int before = transfers;
+        g_smu.pm_dram_map_size_alt = 0;
+        jiffies += 10;
+        transfer_seq = recover_seq;
+        transfer_seq_len = ARRAY_SIZE(recover_seq);
+        transfer_seq_idx = 0;
+        assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_OK);
+        assert(transfers - before == 4);
+
+        /* Exhausting all 5 retries returns the final retryable status and invalidates cache. */
+        before = transfers;
+        jiffies += 10;
+        transfer_seq = NULL;
+        transfer_status = SMU_Return_CmdRejectedBusy;
+        assert(smu_read_pm_table(NULL, table, &len) == SMU_Return_CmdRejectedBusy);
+        assert(transfers - before == 6 && !g_smu.pm_transfer_ok);
+        transfer_status = SMU_Return_OK;
+    }
 
     g_smu.mp1 = (struct smu_mailbox_addrs){ .cmd = 4, .rsp = 32, .args = 8 };
     g_smu.rsmu = (struct smu_mailbox_addrs){ .cmd = 4, .rsp = 32, .args = 8 };

@@ -536,6 +536,45 @@ u32 smu_update_pmtable_size(u32 version) {
     return SMU_Return_Unsupported;
 }
 
+static bool smu_pm_transfer_retryable(enum smu_return_val ret) {
+    return ret == SMU_Return_CmdRejectedPrereq ||
+           ret == SMU_Return_CmdRejectedBusy ||
+           ret == SMU_Return_CommandTimeout;
+}
+
+static enum smu_return_val smu_transfer_pm_table_with_retry(
+    struct pci_dev *dev,
+    enum smu_return_val (*transfer)(struct pci_dev *),
+    const char *label) {
+    static const unsigned int backoff_ms[] = { 10, 25, 100, 250, 250 };
+    enum smu_return_val ret, first_err;
+    size_t tries = 0;
+
+    ret = transfer(dev);
+    if (ret == SMU_Return_OK)
+        return SMU_Return_OK;
+
+    first_err = ret;
+    if (smu_pm_transfer_retryable(ret)) {
+        do {
+            msleep(backoff_ms[tries]);
+            ret = transfer(dev);
+            tries++;
+        } while (smu_pm_transfer_retryable(ret) && tries < ARRAY_SIZE(backoff_ms));
+
+        if (ret == SMU_Return_OK && !g_smu.pm_transfer_ok)
+            pr_info("%s refused (0x%X), accepted after %zu retr%s\n",
+                    label, first_err, tries, tries == 1 ? "y" : "ies");
+        else if (ret != SMU_Return_OK)
+            pr_warn_ratelimited("%s failed (0x%X), %zu retries\n",
+                                label, ret, tries);
+    } else {
+        pr_warn_ratelimited("%s failed (0x%X)\n", label, ret);
+    }
+
+    return ret;
+}
+
 enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
                                       size_t *len) {
     const struct smu_platform_desc *plat = smu_platform_for(g_smu.codename);
@@ -589,31 +628,16 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
 
     if (!g_smu.pm_transfer_ok ||
         time_after(jiffies, g_smu.pm_jiffies + msecs_to_jiffies(1))) {
-        ret = smu_transfer_table_to_dram(dev);
-        if (ret == SMU_Return_CmdRejectedPrereq) {
-            static const unsigned int backoff_ms[] = { 25, 100, 250, 250 };
-            int tries = 0;
-
-            do {
-                msleep(backoff_ms[tries]);
-                ret = smu_transfer_table_to_dram(dev);
-                tries++;
-            } while (ret == SMU_Return_CmdRejectedPrereq && tries < 4);
-
-            if (ret == SMU_Return_OK && !g_smu.pm_transfer_ok)
-                pr_info("PM table transfer refused (0xFD), accepted after %d retr%s\n",
-                        tries, tries == 1 ? "y" : "ies");
-            else if (ret != SMU_Return_OK)
-                pr_warn_ratelimited("PM table transfer refused (0x%X), %d retries\n",
-                                    ret, tries);
-        }
+        ret = smu_transfer_pm_table_with_retry(dev, smu_transfer_table_to_dram,
+                                               "PM table transfer");
         if (ret != SMU_Return_OK) {
             g_smu.pm_transfer_ok = false;
             return ret;
         }
 
         if (g_smu.pm_dram_map_size_alt) {
-            ret = smu_transfer_2nd_table_to_dram(dev);
+            ret = smu_transfer_pm_table_with_retry(dev, smu_transfer_2nd_table_to_dram,
+                                                   "Secondary PM table transfer");
             if (ret != SMU_Return_OK) {
                 g_smu.pm_transfer_ok = false;
                 return ret;

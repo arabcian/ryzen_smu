@@ -133,6 +133,8 @@ class UserspaceTests(unittest.TestCase):
             (smu, "const char *getCodeName("),
             (smu, "enum smu_return_val smu_send_command("),
             (smu, "u32 smu_update_pmtable_size("),
+            (smu, "static bool smu_pm_transfer_retryable("),
+            (smu, "static enum smu_return_val smu_transfer_pm_table_with_retry("),
             (smu, "enum smu_return_val smu_read_pm_table("),
             (drv, "static bool smu_is_readonly_transaction("),
             (drv, "static long transaction_ioctl("),
