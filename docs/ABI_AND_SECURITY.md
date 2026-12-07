@@ -126,7 +126,7 @@ All binary files use **host (little-endian)** byte order.
 
 | Attribute | Mode | Encoding | Description |
 | :--- | :---: | :--- | :--- |
-| `drv_version` | `0444` | ASCII (`"0.4.0\n"`) | Kernel module version string. |
+| `drv_version` | `0444` | ASCII (`"0.4.1\n"`) | Kernel module version string. |
 | `version` | `0444` | ASCII (`"98.79.0\n"`) | SMU firmware version (queried from MP1, or RSMU when `mp1_if_version == 5`). No `"SMU v"` prefix. |
 | `mp1_if_version` | `0444` | ASCII (`"0\n"`–`"5\n"`) | MP1 interface version: `0`=v9, `1`=v10, `2`=v11, `3`=v12, `4`=v13, `5`=disabled/undefined (`IF_VERSION_COUNT`). |
 | `codename` | `0444` | ASCII (`"00\n"`–`"28\n"`) | Zero-padded 2-digit decimal index into `enum smu_processor_codename` ([Hardware Matrix](HARDWARE_MATRIX.md)). |
