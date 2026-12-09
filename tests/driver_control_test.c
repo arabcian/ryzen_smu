@@ -93,6 +93,10 @@ enum smu_return_val smu_read_address(struct pci_dev *dev, u32 addr, u32 *out) {
     (void)dev;
     if (fail_pci && addr == 12)
         return SMU_Return_PCIFailed;
+    if (addr / 4 >= sizeof(registers) / sizeof(registers[0])) {
+        *out = addr;
+        return SMU_Return_OK;
+    }
     *out = registers[addr / 4];
     return SMU_Return_OK;
 }
@@ -101,6 +105,8 @@ enum smu_return_val smu_write_address(struct pci_dev *dev, u32 addr, u32 value) 
     (void)dev;
     if (fail_pci && addr == 40)
         return SMU_Return_PCIFailed;
+    if (addr / 4 >= sizeof(registers) / sizeof(registers[0]))
+        return SMU_Return_OK;
     registers[addr / 4] = value;
     if (addr == 4) {
         registers[8] = SMU_Return_OK;
@@ -335,6 +341,14 @@ int main(void) {
             assert(transaction_ioctl(&rw_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
         }
         tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x03B10570 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x00050204 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x00150D6C };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x00C50204 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_WRITE, .selector = 0x00050204 };
         assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
         tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_WRITE, .selector = 0x03B10570 };
         assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);

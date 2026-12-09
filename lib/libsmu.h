@@ -24,7 +24,7 @@
 #include <pthread.h>
 
 /* Current driver version. libsmu supports the 0.1.7 and 0.2.x-0.4.x ABIs. */
-#define LIBSMU_SUPPORTED_DRIVER_VERSION                    "0.4.1"
+#define LIBSMU_SUPPORTED_DRIVER_VERSION                    "0.4.2"
 
 /**
  * SMU Mailbox Target
