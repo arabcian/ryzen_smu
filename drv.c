@@ -25,6 +25,12 @@
 #include <linux/sched.h>
 #include <linux/security.h>
 #include <linux/uaccess.h>
+#if defined(__KERNEL__)
+#include <linux/kconfig.h>
+#if IS_REACHABLE(CONFIG_ACPI_WMI)
+#include <linux/acpi.h>
+#endif
+#endif
 #include <linux/capability.h>
 
 #include "smu.h"
@@ -36,7 +42,7 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.4.0");
+MODULE_VERSION("0.4.2");
 MODULE_LICENSE("GPL");
 
 #define PCI_DEVICE_ID_AMD_17H_ROOT          0x1450
@@ -138,14 +144,26 @@ static int transaction_open(struct inode *inode, struct file *file) {
 }
 
 /* Allowlist of verified, strictly read-only SMU getter opcodes per codename
- * permitted on an O_RDONLY /dev/ryzen_smu descriptor without CAP_SYS_ADMIN.
- * SMN reads/writes, HSMP, unknown codenames, and every mutating opcode are denied. */
+ * and read-only DRAM UMC configuration/timing SMN registers permitted on an
+ * O_RDONLY /dev/ryzen_smu descriptor without CAP_SYS_ADMIN. */
+static bool smu_is_umc_readonly_addr(u32 addr) {
+    u32 ch = addr >> 20;
+    u32 reg = addr & 0x000FFFFFU;
+
+    if (ch >= 12)
+        return false;
+    return (reg >= 0x50000U && reg <= 0x505FFU) ||
+           reg == 0x50D6CU || reg == 0x50DF0U || reg == 0x50DF4U;
+}
 static bool smu_is_readonly_transaction(enum smu_processor_codename codename,
                                         const struct ryzen_smu_transaction *tx) {
     u32 op = tx->selector;
 
     if (codename <= CODENAME_UNDEFINED || codename >= CODENAME_COUNT)
         return false;
+
+    if (tx->kind == RYZEN_SMU_SMN_READ)
+        return smu_is_umc_readonly_addr(op);
 
     if (tx->kind == RYZEN_SMU_RSMU) {
         if (op == 0x01 || op == 0x02) /* TestMessage, GetSmuVersion */
@@ -254,6 +272,158 @@ static bool smu_is_readonly_transaction(enum smu_processor_codename codename,
     return false;
 }
 
+/* Serialize ACPI AOD WMI calls independently of PCI SMN transactions. */
+static DEFINE_MUTEX(aod_wmi_mutex);
+
+#define RYZEN_SMU_AOD_WMI_GUID "ABBC0F6A-8EA1-11D1-00A0-C90629100000"
+
+static int ryzen_smu_aod_eval_ioctl(struct file *file, unsigned long arg) {
+#ifdef __KERNEL__
+#if IS_REACHABLE(CONFIG_ACPI_WMI)
+    struct ryzen_smu_aod_eval *req;
+    void __user *user = (void __user *)arg;
+    u8 in_bytes[8];
+    struct acpi_buffer in_buf;
+    struct acpi_buffer out_buf = { ACPI_ALLOCATE_BUFFER, NULL };
+    union acpi_object *obj;
+    acpi_status st;
+    bool privileged, is_readonly;
+    int ret = 0;
+
+    /* Respect the fork's kernel lockdown policy for firmware access. */
+    ret = lockdown_check();
+    if (ret)
+        return ret;
+
+    if (!wmi_has_guid(RYZEN_SMU_AOD_WMI_GUID))
+        return -ENOENT;
+
+    privileged = (file->f_mode & FMODE_WRITE) && capable(CAP_SYS_ADMIN);
+    if (!privileged && !(file->f_mode & FMODE_READ))
+        return -EBADF;
+
+    req = kmalloc(sizeof(*req), GFP_KERNEL);
+    if (!req)
+        return -ENOMEM;
+
+    if (copy_from_user(req, user, sizeof(*req))) {
+        ret = -EFAULT;
+        goto out_free_req;
+    }
+
+    if (req->method_id < 1 || req->method_id > 9) {
+        ret = -EINVAL;
+        goto out_free_req;
+    }
+
+    is_readonly = req->method_id != 2 && req->method_id != 5;
+    if (!privileged && !is_readonly) {
+        ret = -EPERM;
+        goto out_free_req;
+    }
+
+    in_bytes[0] = req->arg0 & 0xff;
+    in_bytes[1] = (req->arg0 >> 8) & 0xff;
+    in_bytes[2] = (req->arg0 >> 16) & 0xff;
+    in_bytes[3] = (req->arg0 >> 24) & 0xff;
+    in_bytes[4] = req->arg1 & 0xff;
+    in_bytes[5] = (req->arg1 >> 8) & 0xff;
+    in_bytes[6] = (req->arg1 >> 16) & 0xff;
+    in_bytes[7] = (req->arg1 >> 24) & 0xff;
+    /* AM02 (SetParam) and AM05 (CommandBuffer) both consume (arg0, arg1) = 8 bytes. */
+    in_buf.length = (req->method_id == 2 || req->method_id == 5 || req->arg1 != 0) ? 8 : 4;
+    in_buf.pointer = in_bytes;
+
+    memset(req->data, 0, sizeof(req->data));
+    req->out_type = RYZEN_SMU_AOD_OUT_NONE;
+    req->out_len = 0;
+
+    mutex_lock(&aod_wmi_mutex);
+    st = wmi_evaluate_method(RYZEN_SMU_AOD_WMI_GUID, 0, req->method_id,
+                             &in_buf, &out_buf);
+    mutex_unlock(&aod_wmi_mutex);
+
+    req->status = (u32)st;
+    if (ACPI_FAILURE(st)) {
+        ret = -EIO;
+        goto out_copy;
+    }
+
+    obj = out_buf.pointer;
+    if (obj) {
+        if (obj->type == ACPI_TYPE_INTEGER) {
+            u64 v = obj->integer.value;
+            req->out_type = RYZEN_SMU_AOD_OUT_INT;
+            req->out_len = sizeof(u64);
+            memcpy(req->data, &v, sizeof(u64));
+        } else if (obj->type == ACPI_TYPE_BUFFER) {
+            u32 n = min_t(u32, obj->buffer.length, RYZEN_SMU_AOD_DATA_MAX);
+            req->out_type = RYZEN_SMU_AOD_OUT_BUFFER;
+            req->out_len = n;
+            if (n)
+                memcpy(req->data, obj->buffer.pointer, n);
+        } else if (obj->type == ACPI_TYPE_PACKAGE) {
+            u32 i, pos = 0;
+
+            req->out_type = RYZEN_SMU_AOD_OUT_PACKAGE;
+            for (i = 0; i < obj->package.count; i++) {
+                const union acpi_object *el = &obj->package.elements[i];
+                u8 etype = 0;
+                u16 elen = 0;
+                const void *epayload = NULL;
+                u64 iv = 0;
+
+                if (el->type == ACPI_TYPE_INTEGER) {
+                    etype = 1;
+                    elen = sizeof(u64);
+                    iv = el->integer.value;
+                    epayload = &iv;
+                } else if (el->type == ACPI_TYPE_STRING && el->string.pointer) {
+                    etype = 2;
+                    elen = (u16)min_t(u32, el->string.length, U16_MAX);
+                    epayload = el->string.pointer;
+                } else if (el->type == ACPI_TYPE_BUFFER && el->buffer.pointer) {
+                    etype = 3;
+                    elen = (u16)min_t(u32, el->buffer.length, U16_MAX);
+                    epayload = el->buffer.pointer;
+                }
+
+                if (pos + 3U + elen > RYZEN_SMU_AOD_DATA_MAX) {
+                    ret = -ENOSPC;
+                    break;
+                }
+                req->data[pos++] = etype;
+                req->data[pos++] = elen & 0xff;
+                req->data[pos++] = (elen >> 8) & 0xff;
+                if (elen && epayload) {
+                    memcpy(req->data + pos, epayload, elen);
+                    pos += elen;
+                }
+            }
+            req->out_len = pos;
+        }
+        kfree(out_buf.pointer);
+    }
+
+out_copy:
+    if (copy_to_user(user, req, sizeof(*req)))
+        ret = -EFAULT;
+out_free_req:
+    kfree(req);
+    return ret;
+#else
+    (void)file;
+    (void)arg;
+    return -ENOTTY;
+#endif
+#else
+    (void)file;
+    (void)arg;
+    return -ENOTTY;
+#endif
+}
+
+
 static long transaction_ioctl(struct file *file, unsigned int command, unsigned long arg) {
     struct ryzen_smu_transaction tx;
     smu_req_args_t args;
@@ -261,6 +431,8 @@ static long transaction_ioctl(struct file *file, unsigned int command, unsigned 
     bool privileged;
     int ret = 0;
 
+    if (command == RYZEN_SMU_AOD_EVAL)
+        return ryzen_smu_aod_eval_ioctl(file, arg);
     if (command != RYZEN_SMU_TRANSACTION)
         return -ENOTTY;
     privileged = (file->f_mode & FMODE_WRITE) && capable(CAP_SYS_ADMIN);

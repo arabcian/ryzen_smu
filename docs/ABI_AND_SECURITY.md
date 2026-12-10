@@ -10,7 +10,7 @@ Complete technical reference for the `/dev/ryzen_smu` transaction `ioctl`, the `
 
 | Interface / Path | Mode | Unprivileged Access | Privileged (`root` / `CAP_SYS_ADMIN`) |
 | :--- | :---: | :--- | :--- |
-| `/dev/ryzen_smu` (`RYZEN_SMU_TRANSACTION`) | `0644` | `O_RDONLY`: allowed **only** for verified per-codename read-only SMU getters below (`-EPERM` for everything else) | `O_RDWR` + `CAP_SYS_ADMIN`: full RSMU / MP1 / HSMP / SMN read & write access |
+| `/dev/ryzen_smu` (`RYZEN_SMU_TRANSACTION`) | `0644` | `O_RDONLY`: verified read-only SMU getters and allowlisted UMC SMN reads (`-EPERM` for everything else) | `O_RDWR` + `CAP_SYS_ADMIN`: full RSMU / MP1 / HSMP / SMN read & write access |
 | `/sys/kernel/ryzen_smu_drv/{drv_version,version,codename,mp1_if_version}` | `0444` | Read-only | Read-only |
 | `/sys/kernel/ryzen_smu_drv/{pm_table,pm_table_size,pm_table_version}` | `0444` | Read-only live PM table snapshots | Read-only |
 | `/sys/kernel/ryzen_smu_drv/{smu_args,rsmu_cmd,mp1_smu_cmd,hsmp_smu_cmd,smn}` | `0644` | Read-only (writes fail `-EACCES`) | Read & write (legacy multi-file ABI) |
@@ -18,12 +18,12 @@ Complete technical reference for the `/dev/ryzen_smu` transaction `ioctl`, the `
 ### Unprivileged `O_RDONLY` Getter Allowlist (`drv.c`)
 
 When a process opens `/dev/ryzen_smu` without both `FMODE_WRITE` and `CAP_SYS_ADMIN`, `smu_is_readonly_transaction()` ([`drv.c`](../drv.c)) denies:
-- All `RYZEN_SMU_SMN_READ`, `RYZEN_SMU_SMN_WRITE`, and `RYZEN_SMU_HSMP` transactions
+- All `RYZEN_SMU_SMN_WRITE` and `RYZEN_SMU_HSMP` transactions; SMN reads outside the verified DRAM UMC register allowlist
 - Any unrecognized codename (`CODENAME_UNDEFINED` or out of range)
 - All MP1 calls on platforms without an MP1 mailbox (`Shimada Peak`, `Cyan Skillfish`)
 - Every mutating or unverified opcode (`-EPERM`)
 
-Only the following verified, strictly read-only getters are permitted unprivileged:
+Only the following verified, strictly read-only getters are permitted unprivileged. SMN reads are additionally permitted for channels 0–11 at offsets `0x50000`–`0x505FF`, `0x50D6C`, `0x50DF0` and `0x50DF4` (all other SMN reads remain denied):
 
 | Codename(s) | Allowed `RYZEN_SMU_RSMU` Opcodes | Allowed `RYZEN_SMU_MP1` Opcodes |
 | :--- | :--- | :--- |
@@ -69,6 +69,10 @@ struct ryzen_smu_transaction {
 
 #define RYZEN_SMU_TRANSACTION _IOWR(0xb7, 0, struct ryzen_smu_transaction)
 ```
+
+### ACPI AOD WMI IOCTL (v0.4.2)
+
+`RYZEN_SMU_AOD_EVAL` accepts `struct ryzen_smu_aod_eval` (defined in `ryzen_smu_ioctl.h`) for ACPI AOD WMI methods 1–9 when the platform provides GUID `ABBC0F6A-8EA1-11D1-00A0-C90629100000`. Methods 2 and 5 require an `O_RDWR` descriptor and `CAP_SYS_ADMIN`; the remaining methods follow the upstream read-only policy. This fork additionally enforces kernel lockdown for all AOD WMI requests. Return data is bounded by `RYZEN_SMU_AOD_DATA_MAX` (4096 bytes).
 
 ### Usage Rules
 1. Populate `kind`, `selector`, and `args[0..5]`.
@@ -126,7 +130,7 @@ All binary files use **host (little-endian)** byte order.
 
 | Attribute | Mode | Encoding | Description |
 | :--- | :---: | :--- | :--- |
-| `drv_version` | `0444` | ASCII (`"0.4.0\n"`) | Kernel module version string. |
+| `drv_version` | `0444` | ASCII (`"0.4.2\n"`) | Kernel module version string. |
 | `version` | `0444` | ASCII (`"98.79.0\n"`) | SMU firmware version (queried from MP1, or RSMU when `mp1_if_version == 5`). No `"SMU v"` prefix. |
 | `mp1_if_version` | `0444` | ASCII (`"0\n"`–`"5\n"`) | MP1 interface version: `0`=v9, `1`=v10, `2`=v11, `3`=v12, `4`=v13, `5`=disabled/undefined (`IF_VERSION_COUNT`). |
 | `codename` | `0444` | ASCII (`"00\n"`–`"28\n"`) | Zero-padded 2-digit decimal index into `enum smu_processor_codename` ([Hardware Matrix](HARDWARE_MATRIX.md)). |

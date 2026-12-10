@@ -1475,6 +1475,44 @@ static void pm_transfer_failed(enum smu_return_val status) {
                       status, g_smu.pm_fail_count, delay);
 }
 
+static bool smu_pm_transfer_retryable(enum smu_return_val ret) {
+  return ret == SMU_Return_CmdRejectedPrereq ||
+         ret == SMU_Return_CmdRejectedBusy ||
+         ret == SMU_Return_CommandTimeout;
+}
+
+/* Caller holds smu_hardware_mutex. Drop it only during the retry delay,
+ * preserving the fork's mailbox isolation and PM failure backoff. */
+static enum smu_return_val smu_transfer_pm_table_with_retry(
+    struct pci_dev *dev,
+    enum smu_return_val (*transfer)(struct pci_dev *),
+    const char *label) {
+  static const unsigned int backoff_ms[] = { 10, 25, 100, 250, 250 };
+  enum smu_return_val ret, first_err;
+  size_t tries = 0;
+
+  ret = transfer(dev);
+  if (ret == SMU_Return_OK)
+    return ret;
+
+  first_err = ret;
+  while (smu_pm_transfer_retryable(ret) &&
+         tries < sizeof(backoff_ms) / sizeof(backoff_ms[0])) {
+    smu_unlock_hardware();
+    msleep(backoff_ms[tries++]);
+    smu_lock_hardware();
+    ret = transfer(dev);
+  }
+
+  if (ret == SMU_Return_OK && tries && !g_smu.pm_transfer_ok)
+    pr_info("%s refused (0x%X), accepted after %zu retr%s\n",
+            label, first_err, tries, tries == 1 ? "y" : "ies");
+  else if (ret != SMU_Return_OK)
+    pr_warn_ratelimited("%s failed (0x%X), %zu retries\n",
+                        label, ret, tries);
+  return ret;
+}
+
 enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
                                       size_t *len) {
   u32 ret, version, size;
@@ -1568,33 +1606,11 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
   if (!g_smu.pm_transfer_ok ||
       time_after_eq(jiffies,
                  g_smu.pm_jiffies + msecs_to_jiffies(PM_REFRESH_MIN_MS))) {
-    ret = smu_transfer_table_to_dram(dev);
-    // Zen 4/5 SMUs (e.g. Granite Ridge on module reload, Shimada Peak after boot)
-    // can transiently refuse TransferTableSmu2Dram with 0xFD (CmdRejectedPrereq)
-    // while settling or within a transfer cooldown window. Retry with short backoff
-    // before failing.
-    if (ret == SMU_Return_CmdRejectedPrereq) {
-      static const unsigned int backoff_ms[] = { 25, 100, 250, 250 };
-      int tries = 0;
-
-      do {
-        /* The rejected attempt has no snapshot to copy. Keep PM readers
-         * serialized, but let other hardware requests run while we wait. */
-        smu_unlock_hardware();
-        msleep(backoff_ms[tries]);
-        smu_lock_hardware();
-        ret = smu_transfer_table_to_dram(dev);
-        tries++;
-      } while (ret == SMU_Return_CmdRejectedPrereq && tries < 4);
-      if (ret == SMU_Return_OK && !g_smu.pm_transfer_ok)
-        pr_info("PM table transfer refused (0xFD), accepted after %d retr%s\n",
-                tries, tries == 1 ? "y" : "ies");
-      else if (ret != SMU_Return_OK)
-        pr_warn_ratelimited("PM table transfer refused (0x%X), %d retries\n",
-                            ret, tries);
-    }
+    ret = smu_transfer_pm_table_with_retry(dev, smu_transfer_table_to_dram,
+                                          "PM table transfer");
     if (ret == SMU_Return_OK && g_smu.pm_dram_map_size_alt)
-      ret = smu_transfer_2nd_table_to_dram(dev);
+      ret = smu_transfer_pm_table_with_retry(dev, smu_transfer_2nd_table_to_dram,
+                                            "Secondary PM table transfer");
     if (ret != SMU_Return_OK) {
       pm_transfer_failed(ret);
       return ret;

@@ -57,6 +57,7 @@ static void mock_sleep(unsigned int ms);
 #define WRITE_ONCE(v, x) ((v) = (x))
 #define clamp(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
 #define msecs_to_jiffies(n) (n)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define time_after(a, b) ((a) > (b))
 #define time_before(a, b) ((a) < (b))
 #define U32_MAX 0xFFFFFFFFu
@@ -70,6 +71,8 @@ static bool fail_secondary;
 static bool fail_secondary_map;
 static unsigned int unmaps;
 static enum smu_return_val transfer_status = SMU_Return_OK;
+static const enum smu_return_val *transfer_seq;
+static size_t transfer_seq_len, transfer_seq_idx;
 static bool fail_pci;
 static u32 fail_write_address;
 static bool hold_response;
@@ -140,6 +143,10 @@ int smu_smn_rw_address(struct pci_dev *dev, u32 addr, u32 *value, int write) {
     if (!write) {
         if (fail_pci && addr == 12)
             return -EIO;
+        if (offset / 4 >= ARRAY_SIZE(registers)) {
+            *value = addr;
+            return 0;
+        }
         *value = registers[offset / 4];
         return 0;
     }
@@ -147,6 +154,8 @@ int smu_smn_rw_address(struct pci_dev *dev, u32 addr, u32 *value, int write) {
         return -EIO;
     if (check_smn_lock && addr >= MAILBOX_BASE)
         assert(pthread_mutex_trylock(&amd_smu_mutex) == EBUSY);
+    if (offset / 4 >= ARRAY_SIZE(registers))
+        return 0;
     registers[offset / 4] = *value;
     if (addr == MAILBOX_BASE + 4 && !hold_response) {
         registers[8] = response;
@@ -164,6 +173,8 @@ enum smu_return_val smu_get_pm_table_version(struct pci_dev *dev, u32 *out) {
 enum smu_return_val smu_transfer_table_to_dram(struct pci_dev *dev) {
     (void)dev;
     transfers++;
+    if (transfer_seq && transfer_seq_idx < transfer_seq_len)
+        return transfer_seq[transfer_seq_idx++];
     return transfer_status;
 }
 enum smu_return_val smu_transfer_2nd_table_to_dram(struct pci_dev *dev) {
@@ -333,8 +344,25 @@ int main(void) {
     transfer_status = SMU_Return_CmdRejectedPrereq;
     unsigned int before_retries = transfers;
     assert(read_pm_table(table, &len) == SMU_Return_CmdRejectedPrereq);
-    assert(transfers == before_retries + 5 && pm_retry_sleep_ms == 625);
+    assert(transfers == before_retries + 5 && pm_retry_sleep_ms == 635);
     transfer_status = SMU_Return_OK;
+
+    /* Busy, Timeout and Prereq are transient: retry all three. */
+    {
+        static const enum smu_return_val recover_seq[] = {
+            SMU_Return_CmdRejectedBusy, SMU_Return_CommandTimeout,
+            SMU_Return_CmdRejectedPrereq, SMU_Return_OK,
+        };
+        unsigned int before = transfers;
+        g_smu.pm_dram_map_size_alt = 0;
+        jiffies += 60;
+        transfer_seq = recover_seq;
+        transfer_seq_len = ARRAY_SIZE(recover_seq);
+        transfer_seq_idx = 0;
+        assert(read_pm_table(table, &len) == SMU_Return_OK);
+        assert(transfers - before == 4);
+        transfer_seq = NULL;
+    }
 
     /* Invalidation forgets the mappings, sizes and failure history. */
     g_smu.pm_fail_count = 3;
@@ -490,6 +518,14 @@ int main(void) {
             assert(transaction_ioctl(&rw_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
         }
         tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x03B10570 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x00050204 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x00150D6C };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == 0);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_READ, .selector = 0x00C50204 };
+        assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
+        tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_WRITE, .selector = 0x00050204 };
         assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
         tx = (struct ryzen_smu_transaction){ .kind = RYZEN_SMU_SMN_WRITE, .selector = 0x03B10570 };
         assert(transaction_ioctl(&ro_file, RYZEN_SMU_TRANSACTION, (unsigned long)&tx) == -EPERM);
