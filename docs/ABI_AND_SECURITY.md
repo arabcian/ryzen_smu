@@ -72,7 +72,7 @@ struct ryzen_smu_transaction {
 
 ### ACPI AOD WMI IOCTL (v0.4.2)
 
-`RYZEN_SMU_AOD_EVAL` accepts `struct ryzen_smu_aod_eval` (defined in `ryzen_smu_ioctl.h`) for ACPI AOD WMI methods 1–9 when the platform provides GUID `ABBC0F6A-8EA1-11D1-00A0-C90629100000`. Methods 2 and 5 require an `O_RDWR` descriptor and `CAP_SYS_ADMIN`; the remaining methods follow the upstream read-only policy. This fork additionally enforces kernel lockdown for all AOD WMI requests. Return data is bounded by `RYZEN_SMU_AOD_DATA_MAX` (4096 bytes).
+`RYZEN_SMU_AOD_EVAL` accepts `struct ryzen_smu_aod_eval` (defined in `ryzen_smu_ioctl.h`) for ACPI AOD WMI methods 1–8 when the platform provides GUID `ABBC0F6A-8EA1-11D1-00A0-C90629100000`; any other method id is rejected with `EINVAL`. Methods 2 and 5 require an `O_RDWR` descriptor, `CAP_SYS_ADMIN` and `CAP_SYS_RAWIO`; the remaining methods follow the upstream read-only policy. This fork additionally enforces kernel lockdown for all AOD WMI requests. Return data is bounded by `RYZEN_SMU_AOD_DATA_MAX` (4096 bytes).
 
 ### Usage Rules
 1. Populate `kind`, `selector`, and `args[0..5]`.

@@ -311,7 +311,9 @@ static int ryzen_smu_aod_eval_ioctl(struct file *file, unsigned long arg) {
         goto out_free_req;
     }
 
-    if (req->method_id < 1 || req->method_id > 9) {
+    /* Only the eight known AOD methods (1 GetVer .. 8 OBIE); anything else is
+     * an undocumented firmware entry point and is refused for everyone. */
+    if (req->method_id < 1 || req->method_id > 8) {
         ret = -EINVAL;
         goto out_free_req;
     }
@@ -320,6 +322,12 @@ static int ryzen_smu_aod_eval_ioctl(struct file *file, unsigned long arg) {
     if (!privileged && !is_readonly) {
         ret = -EPERM;
         goto out_free_req;
+    }
+    /* Writes (SetParam, CommandBuffer) need the same CAP_SYS_RAWIO as raw SMU access. */
+    if (!is_readonly) {
+        ret = raw_access_check();
+        if (ret)
+            goto out_free_req;
     }
 
     in_bytes[0] = req->arg0 & 0xff;
@@ -1134,7 +1142,7 @@ static struct pci_device_id ryzen_smu_id_table[] = {
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_1AH_M60H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_17H_MA0H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_19H_M10H_ROOT) },
-    { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_19H_M40H_ROOT) },
+    /* 19H_M40H_ROOT is the same 0x14b5 id as 17H_MA0H_ROOT above: listed once. */
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_19H_M60H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_19H_M70H_ROOT) },
     { PCI_DEVICE(PCI_VENDOR_ID_AMD, PCI_DEVICE_ID_AMD_MI200_ROOT) },

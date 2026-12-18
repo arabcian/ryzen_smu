@@ -1252,6 +1252,18 @@ u32 smu_update_pmtable_size(u32 version) {
     // Split DRAM base into high/low values.
     g_smu.pm_dram_base_alt = g_smu.pm_dram_base >> 32;
     g_smu.pm_dram_base &= 0xFFFFFFFF;
+
+    // Both halves must be real addresses: a firmware that returns a single
+    // 32-bit base would otherwise make the driver ioremap physical address 0.
+    if (g_smu.pm_dram_base == 0 || g_smu.pm_dram_base_alt == 0) {
+      pr_err("PM table base %llX/%X lacks a primary or secondary address",
+             g_smu.pm_dram_base, g_smu.pm_dram_base_alt);
+      g_smu.pm_dram_base = 0;
+      g_smu.pm_dram_base_alt = 0;
+      g_smu.pm_dram_map_size = 0;
+      g_smu.pm_dram_map_size_alt = 0;
+      return SMU_Return_InvalidArgument;
+    }
     break;
   case CODENAME_RAPHAEL:
     switch (version) {
